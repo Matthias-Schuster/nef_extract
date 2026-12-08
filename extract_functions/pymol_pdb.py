@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -7,6 +9,28 @@ from .utils import is_unassigned
 # =============================================================================
 # CSP to PDB Functions
 # =============================================================================
+
+RAMP_COLORS = ["blue", "white", "orange", "red"]
+
+
+def _style_pymol_object(cmd, obj_name, lo, hi, data_resi=None, putty=True):
+    """Colours an object by its B-factor (blue-white-orange-red), optionally as putty.
+
+    data_resi: residue numbers with data (dynamics only); all others are coloured grey.
+    """
+    cmd.show_as("cartoon", obj_name)
+    cmd.spectrum("b", "blue_white_orange_red", selection=obj_name, minimum=lo, maximum=hi)
+
+    # Residues without dynamics data (or with a failed fit) are shown in grey
+    if data_resi is not None:
+        if data_resi:
+            resi = "+".join(str(n).replace("-", "\\-") for n in data_resi)
+            cmd.color("grey70", f"{obj_name} and not resi {resi}")
+        else:
+            cmd.color("grey70", obj_name)
+
+    if putty:
+        cmd.cartoon("putty", obj_name)
 
 
 def csp_to_pdb(
@@ -19,6 +43,7 @@ def csp_to_pdb(
     Vol=False,
     Dyn=True,
     min_val=None,
+    combined=True,
 ):
     """
     Maps NMR metrics (CSPs, Intensity, Volume, or R1/R2/hetNOE) onto a structure,
@@ -44,6 +69,11 @@ def csp_to_pdb(
         min_val (float, optional):
             Manual minimum of the color scale. Defaults to 0 for CSPs/intensities and
             to the smallest value for dynamics data.
+        combined (bool, optional):
+            Additionally saves all mapped spectra in one session
+            ``<analysis_name>_combined.pse``. Each spectrum is a group (putty structure,
+            plain cartoon and its own colour scale); only the first one with data is
+            visible, toggle the others in the object panel. Defaults to True.
     """
 
     from Bio.PDB import MMCIFParser, PDBIO
@@ -120,6 +150,9 @@ def csp_to_pdb(
     active_metrics = [
         cat for cat, s in config.items() if s["active"] and cat in analysis_df.columns.levels[0]
     ]
+
+    # (obj_name, pdb file, lo, hi, data_resi) of every saved session, for the combined one
+    mapped = []
 
     try:
         # --- 1. PREPARATION & CONVERSION ---
@@ -205,96 +238,91 @@ def csp_to_pdb(
             for spec_name in spec_list:
                 label = (analysis_name or prefix) if is_dyn else spec_name
                 print(f"\n--- Mapping {prefix}: {label} ---")
-
-                # Extract data and convert to attenuation if necessary
-                raw_values = analysis_df[(category, spec_name)].astype(float)
-                if settings["calc_attenuation"]:
-                    # negative ratios are noise of fully broadened peaks -> I/I0 = 0
-                    map_values = 1.0 - raw_values.clip(lower=0)
-                    print(f"   (Mapping attenuation: 1 - {prefix})")
-                else:
-                    map_values = raw_values
-
-                # Failed relaxation fits are not mapped
-                if is_dyn and ("Fit", "fit_ok") in analysis_df.columns:
-                    ok = analysis_df[("Fit", "fit_ok")].fillna(False).astype(bool)
-                    map_values = map_values.where(ok)
-
-                # Handle scaling
-                if min_val is not None:
-                    lo = float(min_val)
-                elif is_dyn:
-                    lo = float(np.nanmin(map_values.values))
-                else:
-                    lo = 0.0
-                if max_val is not None:
-                    max_scaling = float(max_val)
-                else:
-                    max_scaling = float(np.nanmax(map_values.values))
-                mode = "manual" if max_val is not None or min_val is not None else "automatic"
-                print(f"📏 Using {mode} scale: {lo:.3f} to {max_scaling:.3f}")
-
-                ppdb = PandasPdb().read_pdb(working_pdb)
-                valid = seq_codes.notna().to_numpy()
-                if is_dyn:
-                    valid = valid & map_values.notna().to_numpy()
-                metric_dict = dict(
-                    zip(seq_codes[valid].astype(int), np.asarray(map_values)[valid])
-                )
-
-                # Map and fill missing residues. For CSPs/intensities with 0.0; for dynamics
-                # with the scale minimum (thin putty), they are coloured grey further below.
-                # A far-off placeholder would distort PyMOL's putty scaling (mean/stdev of b).
-                missing_b = lo if is_dyn else 0.0
-                ppdb.df["ATOM"]["b_factor"] = (
-                    ppdb.df["ATOM"]["residue_number"].map(metric_dict).fillna(missing_b)
-                )
-
-                safe_name = str(label).replace(" ", "_").replace("/", "_")
-                final_pdb = out_path / f"{prefix}_{safe_name}.pdb"
-                ppdb.to_pdb(str(final_pdb))
-
-                # --- 5. PyMOL Logic ---
-                cmd.reinitialize()
-                cmd.feedback("disable", "all", "actions")
-
-                obj_name = f"{prefix}_{safe_name}"
-                cmd.load(str(final_pdb), obj_name)
-                cmd.show_as("cartoon", obj_name)
-                cmd.copy("Cartoon_Obj", obj_name)
-
-                cmd.spectrum(
-                    "b",
-                    "blue_white_orange_red",
-                    selection="all",
-                    minimum=lo,
-                    maximum=max_scaling,
-                )
-
-                # Residues without dynamics data (or with a failed fit) are shown in grey
-                if is_dyn:
-                    data_resi = sorted(int(n) for n in metric_dict)
-                    if data_resi:
-                        resi = "+".join(str(n).replace("-", "\\-") for n in data_resi)
-                        cmd.color("grey70", f"not resi {resi}")
+                try:
+                    # Extract data and convert to attenuation if necessary
+                    raw_values = analysis_df[(category, spec_name)].astype(float)
+                    if settings["calc_attenuation"]:
+                        # negative ratios are noise of fully broadened peaks -> I/I0 = 0
+                        map_values = 1.0 - raw_values.clip(lower=0)
+                        print(f"   (Mapping attenuation: 1 - {prefix})")
                     else:
-                        cmd.color("grey70", "all")
+                        map_values = raw_values
 
-                cmd.ramp_new(
-                    f"{prefix}_Scale",
-                    "none",
-                    range=[lo, max_scaling],
-                    color=["blue", "white", "orange", "red"],
-                )
+                    # Failed relaxation fits are not mapped
+                    if is_dyn and ("Fit", "fit_ok") in analysis_df.columns:
+                        ok = analysis_df[("Fit", "fit_ok")].fillna(False).astype(bool)
+                        map_values = map_values.where(ok)
 
-                cmd.cartoon("putty", obj_name)
+                    # Handle scaling
+                    if min_val is not None:
+                        lo = float(min_val)
+                    elif is_dyn:
+                        lo = float(np.nanmin(map_values.values))
+                    else:
+                        lo = 0.0
+                    if max_val is not None:
+                        max_scaling = float(max_val)
+                    else:
+                        max_scaling = float(np.nanmax(map_values.values))
+                    mode = "manual" if max_val is not None or min_val is not None else "automatic"
+                    print(f"📏 Using {mode} scale: {lo:.3f} to {max_scaling:.3f}")
 
-                cmd.set("ray_shadow", "off")
-                cmd.set("spec_reflect", 0)
+                    ppdb = PandasPdb().read_pdb(working_pdb)
+                    valid = seq_codes.notna().to_numpy()
+                    if is_dyn:
+                        valid = valid & map_values.notna().to_numpy()
+                    metric_dict = dict(
+                        zip(seq_codes[valid].astype(int), np.asarray(map_values)[valid])
+                    )
 
-                pse_filename = out_path / f"{prefix}_{safe_name}.pse"
-                cmd.save(str(pse_filename))
-                print(f"   ✅ Saved session: {pse_filename.name}")
+                    # Map and fill missing residues. For CSPs/intensities with 0.0; for dynamics
+                    # with the scale minimum (thin putty), they are coloured grey further below.
+                    # A far-off placeholder would distort PyMOL's putty scaling (mean/stdev of b).
+                    missing_b = lo if is_dyn else 0.0
+                    ppdb.df["ATOM"]["b_factor"] = (
+                        ppdb.df["ATOM"]["residue_number"].map(metric_dict).fillna(missing_b)
+                    )
+
+                    # File names: keep '-' and '.', e.g. 'ASF1A_MYC_2-33'
+                    safe_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", str(label)).strip("_")
+                    final_pdb = out_path / f"{prefix}_{safe_name}.pdb"
+                    ppdb.to_pdb(str(final_pdb))
+
+                    # --- 5. PyMOL Logic ---
+                    cmd.reinitialize()
+                    cmd.feedback("disable", "all", "actions")
+
+                    # PyMOL object names: only letters, digits and '_'. Characters like
+                    # '(', ')' or '-' break the selection parser ('Invalid selection name').
+                    obj_name = re.sub(r"\W+", "_", f"{prefix}_{safe_name}").strip("_")
+                    data_resi = sorted(int(n) for n in metric_dict) if is_dyn else None
+
+                    cmd.load(str(final_pdb), obj_name)
+                    cmd.copy("Cartoon_Obj", obj_name)
+                    _style_pymol_object(cmd, obj_name, lo, max_scaling, data_resi)
+                    _style_pymol_object(
+                        cmd, "Cartoon_Obj", lo, max_scaling, data_resi, putty=False
+                    )
+
+                    cmd.ramp_new(
+                        f"{prefix}_Scale", "none", range=[lo, max_scaling], color=RAMP_COLORS
+                    )
+
+                    cmd.set("ray_shadow", "off")
+                    cmd.set("spec_reflect", 0)
+
+                    pse_filename = out_path / f"{prefix}_{safe_name}.pse"
+                    cmd.save(str(pse_filename))
+                    print(f"   ✅ Saved session: {pse_filename.name}")
+                    mapped.append((obj_name, final_pdb, lo, max_scaling, data_resi))
+                except Exception as e:
+                    # One failing spectrum should not stop the remaining ones
+                    print(f"   ❌ Mapping failed for '{label}': {e}")
+
+        # --- 5b. COMBINED SESSION ---
+        if combined and len(mapped) > 1:
+            combined_pse = out_path / f"{analysis_name or 'mapping'}_combined.pse"
+            _save_combined_session(cmd, mapped, combined_pse)
 
     except Exception as e:
         print(f"🔥 Critical Failure during mapping: {e}")
@@ -307,3 +335,37 @@ def csp_to_pdb(
             print("🧹 Temporary conversion file removed.")
 
     print("-" * 30 + "\nMapping Complete.")
+
+
+def _save_combined_session(cmd, mapped, pse_filename):
+    """Puts all mapped structures into one PyMOL session.
+
+    Every spectrum becomes a group <obj> with the putty structure <obj>_struct, a plain
+    cartoon copy <obj>_cartoon and its colour scale <obj>_Scale, coloured with the same
+    scale as in its single session.
+    Only the first group with data is enabled (not the all-zero reference spectrum).
+    """
+    print(f"\n--- Combined session: {len(mapped)} structures ---")
+    cmd.reinitialize()
+    cmd.feedback("disable", "all", "actions")
+
+    shown = next((m[0] for m in mapped if m[3] > m[2]), mapped[0][0])
+
+    for obj_name, pdb_file, lo, hi, data_resi in mapped:
+        struct = f"{obj_name}_struct"
+        cartoon = f"{obj_name}_cartoon"
+        ramp = f"{obj_name}_Scale"
+        cmd.load(str(pdb_file), struct)
+        cmd.copy(cartoon, struct)
+        _style_pymol_object(cmd, struct, lo, hi, data_resi)
+        _style_pymol_object(cmd, cartoon, lo, hi, data_resi, putty=False)
+        cmd.ramp_new(ramp, "none", range=[lo, hi], color=RAMP_COLORS)
+        cmd.group(obj_name, f"{struct} {cartoon} {ramp}")
+        if obj_name != shown:
+            cmd.disable(obj_name)
+
+    cmd.set("ray_shadow", "off")
+    cmd.set("spec_reflect", 0)
+    cmd.orient(f"{shown}_struct")
+    cmd.save(str(pse_filename))
+    print(f"   ✅ Saved combined session: {pse_filename.name}")

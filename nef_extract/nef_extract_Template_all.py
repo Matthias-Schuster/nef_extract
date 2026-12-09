@@ -19,6 +19,7 @@ SPECTRA_PLOT = True      # input files for the NMR_plot scripts (1D/2D/3D)
 CYANA_EXPORT = True      # .seq, .prot and .peaks files for CYANA
 CSP_CALCULATION = True   # CSPs and intensity ratios
 DYNAMICS = False         # T1, T2 and hetNOE (set your delays and spectrum numbers first!)
+CHESPI = False           # CheSPI secondary structure from the chemical shifts (downloads CheSPI)
 
 # %% =======================================
 # 3. DATA EXTRACTION
@@ -51,6 +52,13 @@ if SPECTRA_PLOT:
 # ==========================================
 if CYANA_EXPORT:
     ef.export_cyana_project(all_sequences, all_shifts, all_peaks, output_dir=out_dir / "cyana")
+
+# %% CheSPI: one folder per shift list in CheSPI/ (sample conditions are not in the NEF)
+if CHESPI:
+    chespi = ef.run_chespi(
+        all_sequences, all_shifts, output_dir=out_dir / "CheSPI",
+        pH=7.0, temperature=298, ionic_strength=0.15,
+    )
 
 # %% =======================================
 # 5. CSP / INTENSITY ANALYSIS

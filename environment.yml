@@ -12,6 +12,7 @@ dependencies:
   - biopandas
   - pymol-open-source
   - openpyxl
+  - requests
   - pip
   - pip:
     - pynmrstar

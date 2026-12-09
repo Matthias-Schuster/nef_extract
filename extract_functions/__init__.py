@@ -1,4 +1,4 @@
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .parsing import (
     extract_all_nef_data,
@@ -23,6 +23,11 @@ from .cyana import (
     export_cyana_project,
 )
 
+from .chespi import (
+    get_chespi,
+    run_chespi,
+)
+
 from .dynamics import (
     fit_relaxation,
     calc_hetnoe,
@@ -35,6 +40,7 @@ from .plotting import (
     plot_relaxation_rates,
     plot_relaxation_curves,
     plot_dynamics_overview,
+    plot_chespi,
 )
 
 from .pymol_pdb import (

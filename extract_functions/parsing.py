@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pynmrstar
 
-from .utils import force_numeric
+from .utils import SpectrumList, force_numeric
 
 # =============================================================================
 # READ .nef Functions
@@ -174,6 +174,9 @@ def extract_all_nef_data(filepath, report=False, spectra_plot=False, output_dir=
         print(f"Shift List:\t {name}")
     for name in peaks:
         print(f"Peak List:\t {name}")
+    if not peaks:
+        print("⚠️ No peak lists found in this NEF file – CSP, intensity and dynamics analyses "
+              "need peaks. Export the NEF from CCPN again with the peak lists included.")
     _report_noise_sd(peaks)
 
     if report:
@@ -232,7 +235,7 @@ def print_spectrum_menu(peak_dict):
     Displays the current spectrum mapping and provides
     the list 's' used for indexing in the analysis.
     """
-    s = list(peak_dict.keys())
+    s = SpectrumList(peak_dict.keys())
 
     print("\n" + "=" * 25)
     print("      SPECTRUM MENU")
@@ -244,6 +247,8 @@ def print_spectrum_menu(peak_dict):
         extra = f"   (noise SD {sd:.3g})" if sd is not None else ""
         print(f" {i:2} -> {str(name).ljust(width)}{extra}".rstrip())
 
+    if not s:
+        print(" (no peak lists in the NEF file)")
     print("=" * 25)
 
     return s

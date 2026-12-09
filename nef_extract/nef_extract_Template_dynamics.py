@@ -15,6 +15,11 @@ input_nef = paths["input_nef"]
 out_dir = paths["project_out"]
 input_dir = paths["input_dir"]
 
+# Plot style (PLOT_STYLES at the top of extract_functions/plotting.py): "default", "paper",
+# "presentation" or your own. Single changes, e.g. show=False (only save),
+# formats=["png", "svg"] or color_csp="navy".
+ef.set_style("default")
+
 # %% =======================================
 # 3. DATA EXTRACTION
 # ==========================================

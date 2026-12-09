@@ -1,4 +1,4 @@
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 from .parsing import (
     extract_all_nef_data,
@@ -34,6 +34,9 @@ from .dynamics import (
 )
 
 from .plotting import (
+    PLOT_STYLES,
+    set_style,
+    get_style,
     get_nmr_plot_config,
     plot_nmr_metrics,
     plot_combined,

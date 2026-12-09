@@ -106,17 +106,30 @@ VAL_LEU_OVERRIDES = {
     "HD%": "QQD",
 }
 
+# Phe and Tyr: the ring protons are numbered like their carbons (HD1 on CD1, HE1 on CE1).
+# The general map uses HDx -> HD2 / HEx -> HE2 (correct for CH2 groups of Pro, Arg, Lys),
+# which would put HDx and CDx on different sides of the ring.
+AROMATIC_OVERRIDES = {
+    "HDx": "HD1",
+    "HDy": "HD2",
+    "HEx": "HE1",
+    "HEy": "HE2",
+}
+
 
 def get_cyana_atom_name(atom_name, residue_name):
     """
     Maps NEF/standard atom names to CYANA/XEASY nomenclature.
-    Applies the double pseudoatoms (QQG/QQD) for Valine and Leucine.
+    Applies the double pseudoatoms (QQG/QQD) for Valine and Leucine and the ring
+    numbering of Phe/Tyr (HDx -> HD1 like CDx -> CD1).
     """
     res = str(residue_name).upper()
     atm = str(atom_name)
 
     if res in ("VAL", "LEU") and atm in VAL_LEU_OVERRIDES:
         return VAL_LEU_OVERRIDES[atm]
+    if res in ("PHE", "TYR") and atm in AROMATIC_OVERRIDES:
+        return AROMATIC_OVERRIDES[atm]
     return CYANA_ATOM_MAP.get(atm, atm)
 
 
@@ -357,7 +370,8 @@ def export_cyana_peaks(peak_dict, output_dir="results/cyana_export"):
             if lines:
                 f.write("\n".join(lines) + "\n")
 
-    print(f"✅ Exported {len(peak_dict)} .peaks files sequentially to {output_dir}/")
+    n_written = sum(not df.empty for df in peak_dict.values())
+    print(f"✅ Exported {n_written} .peaks files sequentially to {output_dir}/")
 
 
 def export_cyana_project(sequences_dict, shifts_dict, peak_dict, output_dir):

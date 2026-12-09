@@ -17,6 +17,11 @@ input_nef = paths["input_nef"]
 out_dir = paths["project_out"]
 input_dir = paths["input_dir"]
 
+# Plot style (PLOT_STYLES at the top of extract_functions/plotting.py): "default", "paper",
+# "presentation" or your own. Single changes, e.g. show=False (only save),
+# formats=["png", "svg"] or color_csp="navy".
+ef.set_style("default")
+
 # %% =======================================
 # 3. DATA EXTRACTION
 # ==========================================
@@ -68,7 +73,7 @@ project_data = {
 analysis_1 = ef.add_analysis_to_master(
     project_data,
     ref_spectra=0,
-    spectra_to_analyze=s,
+    spectra_to_analyze=s,      # all (the reference and non-matching spectra are left out)
     align=True,
     normalization_factor=0.95,
     # alpha={"15N": 0.142, "13C": 0.33},  # CSP weights (default); 13C: CO 0.33, Cα/methyl ~0.25

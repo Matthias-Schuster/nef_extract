@@ -33,6 +33,26 @@ THREE_TO_ONE = {
 UNASSIGNED = "unassigned"
 
 
+class SpectrumList(list):
+    """
+    Spectrum names of the spectrum menu (s[0], s[3], ...). A number that is not in the
+    menu gives a clear message instead of 'list index out of range'.
+    """
+
+    def __getitem__(self, i):
+        try:
+            return super().__getitem__(i)
+        except IndexError:
+            if not len(self):
+                raise IndexError(
+                    "The spectrum menu is empty: no peak lists were found in the NEF file. "
+                    "Export the NEF from CCPN again with the peak lists included."
+                ) from None
+            raise IndexError(
+                f"Spectrum number {i} is not in the spectrum menu (0 – {len(self) - 1})."
+            ) from None
+
+
 def force_numeric(column):
     """Converts a column to numbers, unless this would destroy valid strings like '3-1'."""
     converted = pd.to_numeric(column, errors="coerce")

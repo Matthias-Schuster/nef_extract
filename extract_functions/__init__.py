@@ -14,6 +14,7 @@ from .spectra_plot import (
 from .csp import (
     create_master_pivot,
     add_analysis_to_master,
+    csp_threshold,
 )
 
 from .cyana import (

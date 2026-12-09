@@ -23,16 +23,34 @@ def _resi_sel(numbers):
     return "resi " + "+".join(str(n).replace("-", "\\-") for n in numbers)
 
 
-def _style_pymol_object(cmd, obj_name, lo, hi, grey_sel=None, putty=True):
+def _keys_sel(keys, chain_map):
+    """PyMOL selection of mapping keys (residue numbers or (chain, number)); None if empty."""
+    keys = list(keys)
+    if not keys:
+        return None
+    if chain_map is None:
+        return _resi_sel(sorted(keys))
+    per_chain = {}
+    for c, n in keys:
+        per_chain.setdefault(c, []).append(n)
+    return " or ".join(
+        f"({_chain_sel(c)} and {_resi_sel(sorted(ns))})" for c, ns in per_chain.items()
+    )
+
+
+def _style_pymol_object(cmd, obj_name, lo, hi, grey_sel=None, putty=True, extra=None):
     """Colours an object by its B-factor (blue-white-orange-red), optionally as putty.
 
     grey_sel: PyMOL selection (inside the object) that is coloured grey, e.g. residues
-    without dynamics data or chains that were not mapped.
+    without data or chains that were not mapped.
+    extra: list of (selection, colour), e.g. peaks that disappeared in the spectrum.
     """
     cmd.show_as("cartoon", obj_name)
     cmd.spectrum("b", "blue_white_orange_red", selection=obj_name, minimum=lo, maximum=hi)
     if grey_sel:
         cmd.color("grey70", f"{obj_name} and ({grey_sel})")
+    for sel, colour in extra or []:
+        cmd.color(colour, f"{obj_name} and ({sel})")
     if putty:
         cmd.cartoon("putty", obj_name)
 
@@ -73,6 +91,7 @@ def csp_to_pdb(
     combined=True,
     chain=None,
     common_scale=True,
+    color_not_observed="purple",
 ):
     """
     Maps NMR metrics (CSPs, Intensity, Volume, or R1/R2/hetNOE) onto a structure,
@@ -113,6 +132,15 @@ def csp_to_pdb(
             get the same colour scale (0 to the largest value of all spectra), so the
             sessions can be compared. False: every spectrum is scaled to its own maximum.
             Ignored if ``max_val`` is given.
+        color_not_observed (str, optional):
+            PyMOL colour of residues whose peak is in the reference but missing in the
+            spectrum (broadened beyond detection or shifted too far, column group
+            'Not_Observed'). They get the thickest putty tube. Default "purple".
+            None: shown like residues without data.
+
+    Colours: the B-factor scale (blue-white-orange-red) for residues with a value,
+    grey for residues without data (no peak in the reference, prolines, unassigned,
+    chains that were not mapped) and ``color_not_observed`` for disappeared peaks.
     """
 
     from Bio.PDB import MMCIFParser, PDBIO
@@ -186,11 +214,11 @@ def csp_to_pdb(
         }
 
     # Filter for metrics that are requested AND exist in the DataFrame
-    active_metrics = [
-        cat for cat, s in config.items() if s["active"] and cat in analysis_df.columns.levels[0]
-    ]
+    present = set(analysis_df.columns.get_level_values(0))
+    active_metrics = [cat for cat, s in config.items() if s["active"] and cat in present]
 
-    # (obj_name, pdb file, lo, hi, grey selection) of every saved session, for the combined one
+    # (obj_name, pdb file, lo, hi, grey selection, extra colours) of every saved session,
+    # for the combined one
     mapped = []
 
     try:
@@ -287,11 +315,6 @@ def csp_to_pdb(
             print(f"❌ Failed to parse structure for safety check: {e}")
             return
 
-        mapped_chains = sorted(set(chain_map.values())) if chain_map else []
-        other_chains_sel = (
-            "not (" + " or ".join(_chain_sel(c) for c in mapped_chains) + ")"
-            if mapped_chains and len(mapped_chains) < len(pdb_chains) else None
-        )
         valid_rows = np.array([k is not None for k in row_keys])
 
         # --- 4. THE MAPPING LOOP ---
@@ -330,18 +353,24 @@ def csp_to_pdb(
                     if settings["calc_attenuation"]:
                         print(f"   (Mapping attenuation: 1 - {prefix})")
 
-                    valid = valid_rows.copy()
-                    if is_dyn:
-                        valid &= map_values.notna().to_numpy()
-                    if not np.isfinite(map_values.to_numpy()[valid_rows]).any():
+                    vals = map_values.to_numpy(dtype=float)
+                    valid = valid_rows & np.isfinite(vals)
+                    if not valid.any():
                         print("   ⚠️ No values to map – skipped.")
                         continue
+
+                    # Peaks of the reference that are missing in this spectrum
+                    lost_rows = np.zeros(len(vals), dtype=bool)
+                    if color_not_observed and ("Not_Observed", spec_name) in analysis_df.columns:
+                        lost_rows = (analysis_df[("Not_Observed", spec_name)]
+                                     .fillna(False).astype(bool).to_numpy(copy=True))
+                        lost_rows &= valid_rows & ~valid
 
                     # Handle scaling
                     if min_val is not None:
                         lo = float(min_val)
                     elif is_dyn:
-                        lo = float(np.nanmin(map_values.to_numpy()[valid]))
+                        lo = float(np.min(vals[valid]))
                     else:
                         lo = 0.0
                     if max_val is not None:
@@ -349,20 +378,21 @@ def csp_to_pdb(
                     elif common_hi is not None:
                         max_scaling = common_hi
                     else:
-                        max_scaling = float(np.nanmax(map_values.to_numpy()[valid_rows]))
+                        max_scaling = float(np.max(vals[valid]))
                     mode = ("manual" if max_val is not None or min_val is not None
                             else "common" if common_hi is not None else "automatic")
                     print(f"📏 Using {mode} scale: {lo:.3f} to {max_scaling:.3f}")
 
                     ppdb = PandasPdb().read_pdb(working_pdb)
-                    metric_dict = {
-                        k: v for k, v, ok in zip(row_keys, map_values.to_numpy(), valid) if ok
-                    }
+                    metric_dict = {k: v for k, v, ok in zip(row_keys, vals, valid) if ok}
+                    lost_keys = {k for k, lost in zip(row_keys, lost_rows) if lost}
+                    lost_keys -= set(metric_dict)
+                    # Disappeared peaks: thickest putty tube, own colour (set below)
+                    b_values = {**{k: max_scaling for k in lost_keys}, **metric_dict}
 
-                    # Map and fill missing residues. For CSPs/intensities with 0.0; for dynamics
-                    # with the scale minimum (thin putty), they are coloured grey further below.
-                    # A far-off placeholder would distort PyMOL's putty scaling (mean/stdev of b).
-                    missing_b = lo if is_dyn else 0.0
+                    # Residues without data get the scale minimum (thin putty) and are
+                    # coloured grey below. A far-off placeholder would distort PyMOL's
+                    # putty scaling (mean/stdev of b).
                     atoms = ppdb.df["ATOM"]
                     if chain_map is None:
                         keys = atoms["residue_number"]
@@ -371,30 +401,21 @@ def csp_to_pdb(
                             list(zip(atoms["chain_id"].astype(str), atoms["residue_number"])),
                             index=atoms.index,
                         )
-                    atoms["b_factor"] = keys.map(metric_dict).fillna(missing_b)
+                    atoms["b_factor"] = keys.map(b_values).fillna(lo)
 
                     # File names: keep '-' and '.', e.g. 'ASF1A_MYC_2-33'
                     safe_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", str(label)).strip("_")
                     final_pdb = out_path / f"{prefix}_{safe_name}.pdb"
                     ppdb.to_pdb(str(final_pdb))
 
-                    # Grey: residues without dynamics data and chains that were not mapped
-                    grey_sel = other_chains_sel
-                    if is_dyn:
-                        data_keys = [k for k, v in metric_dict.items() if pd.notna(v)]
-                        if not data_keys:
-                            grey_sel = "all"
-                        elif chain_map is None:
-                            grey_sel = f"not {_resi_sel(sorted(data_keys))}"
-                        else:
-                            per_chain = {}
-                            for c, n in data_keys:
-                                per_chain.setdefault(c, []).append(n)
-                            data_sel = " or ".join(
-                                f"({_chain_sel(c)} and {_resi_sel(sorted(ns))})"
-                                for c, ns in per_chain.items()
-                            )
-                            grey_sel = f"not ({data_sel})"
+                    # Grey: residues without data (and chains that were not mapped)
+                    shown_sel = _keys_sel(b_values, chain_map)
+                    grey_sel = f"not ({shown_sel})" if shown_sel else "all"
+                    extra = []
+                    if lost_keys:
+                        extra.append((_keys_sel(lost_keys, chain_map), color_not_observed))
+                        print(f"   {len(lost_keys)} residue(s) not observed (peak only in the "
+                              f"reference) -> {color_not_observed}")
 
                     # --- 5. PyMOL Logic ---
                     cmd.reinitialize()
@@ -406,9 +427,9 @@ def csp_to_pdb(
 
                     cmd.load(str(final_pdb), obj_name)
                     cmd.copy("Cartoon_Obj", obj_name)
-                    _style_pymol_object(cmd, obj_name, lo, max_scaling, grey_sel)
+                    _style_pymol_object(cmd, obj_name, lo, max_scaling, grey_sel, extra=extra)
                     _style_pymol_object(
-                        cmd, "Cartoon_Obj", lo, max_scaling, grey_sel, putty=False
+                        cmd, "Cartoon_Obj", lo, max_scaling, grey_sel, putty=False, extra=extra
                     )
 
                     cmd.ramp_new(
@@ -421,7 +442,7 @@ def csp_to_pdb(
                     pse_filename = out_path / f"{prefix}_{safe_name}.pse"
                     cmd.save(str(pse_filename))
                     print(f"   ✅ Saved session: {pse_filename.name}")
-                    mapped.append((obj_name, final_pdb, lo, max_scaling, grey_sel))
+                    mapped.append((obj_name, final_pdb, lo, max_scaling, grey_sel, extra))
                 except Exception as e:
                     # One failing spectrum should not stop the remaining ones
                     print(f"   ❌ Mapping failed for '{label}': {e}")
@@ -458,14 +479,14 @@ def _save_combined_session(cmd, mapped, pse_filename):
 
     shown = next((m[0] for m in mapped if m[3] > m[2]), mapped[0][0])
 
-    for obj_name, pdb_file, lo, hi, grey_sel in mapped:
+    for obj_name, pdb_file, lo, hi, grey_sel, extra in mapped:
         struct = f"{obj_name}_struct"
         cartoon = f"{obj_name}_cartoon"
         ramp = f"{obj_name}_Scale"
         cmd.load(str(pdb_file), struct)
         cmd.copy(cartoon, struct)
-        _style_pymol_object(cmd, struct, lo, hi, grey_sel)
-        _style_pymol_object(cmd, cartoon, lo, hi, grey_sel, putty=False)
+        _style_pymol_object(cmd, struct, lo, hi, grey_sel, extra=extra)
+        _style_pymol_object(cmd, cartoon, lo, hi, grey_sel, putty=False, extra=extra)
         cmd.ramp_new(ramp, "none", range=[lo, hi], color=RAMP_COLORS)
         cmd.group(obj_name, f"{struct} {cartoon} {ramp}")
         if obj_name != shown:

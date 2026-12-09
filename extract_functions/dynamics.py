@@ -286,7 +286,8 @@ def fit_relaxation(
             fit than σ explains (χ² > 1); never down. Only for 'duplicates' / noise
             ('fit' errors already contain the scatter). Defaults to True.
         align (bool, optional):
-            Align the result to the full sequence (needs project_data['sequences']).
+            Align the result to the full sequence (needs project_data['sequences']);
+            with a multi-chain sequence also matched by chain.
         seq_index (int, optional):
             Which sequence to align to. Defaults to 0.
         filename (str, optional):
@@ -412,11 +413,12 @@ def fit_relaxation(
     fits["rel_error"] = fits["R_error"] / fits["R"]
 
     r, r_err = fits["R"], fits["R_error"]
+    r_pos = r.where(r > 0)  # R = 0 (fit at its lower bound) would give T = inf
     result = pd.concat(
         {
             "Intensity": table,
             rate: pd.DataFrame({"value": r, "error": r_err}),
-            time: pd.DataFrame({"value": 1000 / r, "error": 1000 * r_err / r**2}),
+            time: pd.DataFrame({"value": 1000 / r_pos, "error": 1000 * r_err / r_pos**2}),
             "Fit": fits[
                 [
                     "I0", "I0_error", "offset", "r_squared", "chi2_red", "error_scale",
@@ -560,7 +562,8 @@ def calc_hetnoe(
         noise (float, tuple or dict, optional):
             Noise SD (same units as the peak heights). The SD stored by CCPN in the NEF
             file is used first, this value only for spectra without one: a number for all
-            spectra, (noise_sat, noise_ref) with None allowed, or {spectrum_name: noise}.
+            spectra, (noise_sat, noise_ref) with None allowed, or {spectrum name or menu
+            number: noise}.
             Without any noise SD the peak uncertainties from the NEF file are used.
             CCPN: Estimate Noise (EN) -> 'SD', not the 'Noise Level' (= mean + 3.5 SD).
         use_nef_noise (bool, optional):
@@ -568,7 +571,8 @@ def calc_hetnoe(
         metric (str, optional):
             'height' (default) or 'volume'.
         align (bool, optional):
-            Align the result to the full sequence (needs project_data['sequences']).
+            Align the result to the full sequence (needs project_data['sequences']);
+            with a multi-chain sequence also matched by chain.
         seq_index (int, optional):
             Which sequence to align to. Defaults to 0.
         filename (str, optional):
@@ -595,6 +599,13 @@ def calc_hetnoe(
 
     # Noise SD per spectrum: stored by CCPN in the NEF first, otherwise the given value
     nef_noise = _nef_noise(peaks_dict, spectra) if use_nef_noise else {}
+    if isinstance(noise, dict):
+        # menu numbers -> spectrum names (like in add_analysis_to_master / fit_relaxation)
+        names = SpectrumList(peaks_dict.keys())
+        noise = {names[k] if isinstance(k, (int, np.integer)) else k: v for k, v in noise.items()}
+        unknown = [k for k in noise if k not in spectra]
+        if unknown:
+            print(f"⚠️ noise: {', '.join(map(str, unknown))} not in this analysis – ignored.")
 
     ratios, ratio_errs = [], []
     for s_name, r_name in zip(sat, ref):

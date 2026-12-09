@@ -62,6 +62,61 @@ def _csp_weights(dims, alpha):
     return weights
 
 
+def csp_threshold(csp_values, sigma=1.0, clip=3.0, robust_start=True, details=False):
+    """
+    Significance threshold of CSPs by iterative sigma clipping
+    (Schumann et al., J. Biomol. NMR 2007, doi:10.1007/s10858-007-9197-z).
+
+    1. Start value of σ (see ``robust_start``).
+    2. CSPs above ``clip`` · σ (default 3σ) are left out and σ is calculated again as
+       standard deviation to zero, sqrt(mean(Δδ²)), of the remaining CSPs.
+    3. Repeated until the selection does not change: σ₀ (corrected standard deviation).
+    Threshold = ``sigma`` · σ₀ (default 1σ₀; 2σ₀ is stricter).
+
+    robust_start=True (default): σ starts from the median (σ ≈ 1.2 · median, the ratio
+    for 2D CSPs of unperturbed residues). Then the threshold also describes the
+    unperturbed residues if up to about half of the residues shift. With the original
+    start (robust_start=False: σ of all CSPs) the clipping already fails from about
+    25-30 % shifting residues, because 3σ of all values is above every CSP. With few
+    shifting residues both give the same value. If most residues shift, no statistical
+    threshold works: use a fixed value, e.g. the CSP between two reference spectra.
+
+    Args:
+        csp_values (array-like): CSPs (NaN is ignored).
+        sigma (float): Multiple of σ₀ used as threshold. Defaults to 1.
+        clip (float): Values above clip · σ are left out in every round. Defaults to 3.
+        robust_start (bool): Start from the median instead of σ of all CSPs.
+        details (bool): Also return σ₀ and the number of left-out residues.
+
+    Returns:
+        float (threshold in ppm), or with details=True a dict with 'threshold',
+        'sigma0', 'n_used' and 'n_excluded'. NaN if there are no values.
+    """
+    v = np.asarray(csp_values, dtype=float)
+    v = v[np.isfinite(v)]
+    if not len(v):
+        result = {"threshold": np.nan, "sigma0": np.nan, "n_used": 0, "n_excluded": 0}
+        return result if details else np.nan
+
+    # RMS / median = 1 / sqrt(ln 4) ≈ 1.20 for 2D CSPs of unperturbed residues (Rayleigh)
+    sigma0 = float(np.median(v) * 1.2011) if robust_start else float(np.sqrt(np.mean(v**2)))
+    used, n_prev = v, -1
+    for _ in range(1000):
+        selected = v[v <= clip * sigma0]
+        if not len(selected) or len(selected) == n_prev:
+            break
+        used, n_prev = selected, len(selected)
+        sigma0 = float(np.sqrt(np.mean(used**2)))
+
+    result = {
+        "threshold": sigma * sigma0,
+        "sigma0": sigma0,
+        "n_used": int(len(used)),
+        "n_excluded": int(len(v) - len(used)),
+    }
+    return result if details else result["threshold"]
+
+
 def create_master_pivot(peaks_dict, ref_spectrum=None, output_dir=None):
     """
     Combines all 2D spectra with the same dimensions into one master table (one row per
@@ -309,17 +364,23 @@ def normalize_series(series, normalization_factor=1, clip_lower=True):
     return normalized.clip(lower=0) if clip_lower else normalized
 
 
-def align_to_full_sequence(pivot_df, sequence_df, match_residue_name=True):
+def align_to_full_sequence(pivot_df, sequence_df, match_residue_name=True, match_chain=None):
     """
-    Aligns NMR data to a full sequence skeleton.
+    Aligns NMR data to a full sequence skeleton (one row per residue of the sequence).
 
     Final output index remains:
         chain_code, sequence_code, residue_name
 
-    Matching ignores chain_code and uses either:
-        sequence_code + residue_name
-    or:
-        sequence_code only
+    Matching uses sequence_code + residue_name (or sequence_code only). The chain:
+      - sequence with one chain: ignored, every peak with this number and residue type
+        is put on it (e.g. a fragment shown on the full-length numbering).
+      - sequence with several chains: matched too, so the chains stay separate
+        (complexes, or several constructs as chains). If the peaks have chain codes that
+        are not in the sequence, the chain is ignored (with a message).
+    ``match_chain`` True / False forces one of both.
+
+    If several peak rows end up on the same residue, every spectrum (and every result
+    column group) takes the first row that has data for it; a message counts conflicts.
     """
 
     def norm_seq(x):
@@ -343,25 +404,36 @@ def align_to_full_sequence(pivot_df, sequence_df, match_residue_name=True):
     )
 
     # 2. Build matching keys
-    key_cols = ["_seq_key", "_res_key"] if match_residue_name else ["_seq_key"]
-
     skeleton_index_df = skeleton.index.to_frame(index=False)
-    skeleton_index_df["_seq_key"] = skeleton_index_df["sequence_code"].apply(norm_seq)
-    skeleton_index_df["_res_key"] = skeleton_index_df["residue_name"].apply(get_one_letter)
-
     pivot_index_df = pivot_df.index.to_frame(index=False)
-    pivot_index_df["_seq_key"] = pivot_index_df["sequence_code"].apply(norm_seq)
-    pivot_index_df["_res_key"] = pivot_index_df["residue_name"].apply(get_one_letter)
+    for df in (skeleton_index_df, pivot_index_df):
+        df["_chain_key"] = df["chain_code"].apply(norm_seq)
+        df["_seq_key"] = df["sequence_code"].apply(norm_seq)
+        df["_res_key"] = df["residue_name"].apply(get_one_letter)
+
+    skel_chains = set(skeleton_index_df["_chain_key"].dropna())
+    assigned = ~pivot_index_df["residue_name"].apply(is_unassigned)
+    peak_chains = set(pivot_index_df.loc[assigned, "_chain_key"].dropna())
+    if match_chain is None:
+        match_chain = len(skel_chains) > 1 and peak_chains <= skel_chains
+        if len(skel_chains) > 1 and not match_chain:
+            print(f"⚠️ The sequence has chains {', '.join(sorted(skel_chains))}, but the peaks "
+                  f"also have other chain codes ({', '.join(sorted(peak_chains - skel_chains))}) "
+                  "– the chain is ignored, peaks are put on every chain with this number. "
+                  "Choose the sequence of one chain with seq_index.")
+
+    key_cols = ["_seq_key", "_res_key"] if match_residue_name else ["_seq_key"]
+    if match_chain:
+        key_cols = ["_chain_key"] + key_cols
+        if len(skel_chains) > 1:
+            print(f"🔗 Sequence with chains {', '.join(sorted(skel_chains))}: matched by chain.")
 
     if len(key_cols) == 1:
         skeleton_key = pd.Index(skeleton_index_df[key_cols[0]], name=key_cols[0])
         pivot_key = pd.Index(pivot_index_df[key_cols[0]], name=key_cols[0])
     else:
         skeleton_key = pd.MultiIndex.from_frame(skeleton_index_df[key_cols])
-        skeleton_key.names = key_cols
-
         pivot_key = pd.MultiIndex.from_frame(pivot_index_df[key_cols])
-        pivot_key.names = key_cols
 
     # 3. Reindex NMR data onto sequence skeleton
     pivot_tmp = pivot_df.copy()
@@ -382,11 +454,22 @@ def align_to_full_sequence(pivot_df, sequence_df, match_residue_name=True):
         print(f"ℹ️ Alignment leaves out {int(outside.sum())} peak(s) ({txt}). "
               "Use align=False to keep them.")
 
+    # Several rows on one residue (e.g. peaks of different chains on a one-chain sequence):
+    # per column group (spectrum, CSPs, ...) the first row that has data for it, so the
+    # values of one peak are never mixed with those of another
     if pivot_tmp.index.duplicated().any():
-        pivot_tmp = pivot_tmp.groupby(
-            level=list(range(pivot_tmp.index.nlevels)),
-            sort=False,
-        ).first()
+        levels = list(range(pivot_tmp.index.nlevels))
+        blocks, n_conflicts = [], 0
+        for group in pivot_tmp.columns.get_level_values(0).unique():
+            block = pivot_tmp.loc[:, [group]]
+            has_data = block.notna().any(axis=1)
+            n_conflicts = max(n_conflicts, int((has_data.groupby(level=levels).sum() > 1).sum()))
+            block = block[has_data.to_numpy()]
+            blocks.append(block[~block.index.duplicated(keep="first")])
+        pivot_tmp = pd.concat(blocks, axis=1)
+        if n_conflicts:
+            print(f"⚠️ {n_conflicts} residue(s) have peaks of the same spectrum in several chains "
+                  "– the first one is used. Choose the sequence of one chain with seq_index.")
 
     aligned_data = pivot_tmp.reindex(skeleton_key)
 
@@ -462,11 +545,14 @@ def add_analysis_to_master(
             for all. The reference itself and spectra that are not in the master pivot
             (not 2D or other dimensions) are left out automatically (with a message).
         align (bool, optional):
-            Whether to align the NMR data against a full protein
-            sequence skeleton from the NEF file. Defaults to False.
+            Put the results on the full sequence from the NEF file (one row per residue,
+            residues without peaks stay empty). Matched by residue number and type; with
+            a multi-chain sequence also by chain. Peaks that are not in the sequence are
+            left out (printed). Defaults to False.
         seq_index (int, optional):
-            The index of the sequence in the NEF dictionary
-            to align to. Defaults to 0.
+            The index of the sequence in the NEF dictionary to align to (order as printed
+            by extract_all_nef_data; with several chains 0 is '<name>_all' with all
+            chains, then one entry per chain). Defaults to 0.
         alpha (float or dict, optional):
             Weights of the CSP calculation, CSP = sqrt((w1·Δδ1)² + (w2·Δδ2)²).
             None (default): automatic from the NEF dimensions, 1H = 1, 15N = 0.142,
@@ -523,6 +609,9 @@ def add_analysis_to_master(
         pd.DataFrame:
             The final compiled DataFrame containing metadata, coordinates,
             CSPs, and calculated ratios, optionally aligned to the full sequence.
+            ('Not_Observed', <spectrum>) is True for residues whose peak is in the
+            reference but missing in this spectrum (broadened beyond detection or shifted
+            too far). They have no CSP / ratio; plots and PyMOL mark them separately.
     """
 
     # --- 1. Normalize Input ---
@@ -686,8 +775,6 @@ def add_analysis_to_master(
                     s_t = float(n_t) * spec_scale
                     err_series = np.sqrt(s_t**2 + (ratio_series * float(n_r)) ** 2) / safe_ref.abs()
                     lod_series = (lod_sigma * s_t / safe_ref.abs()).where(ratio_series.notna())
-                    if spec_name == ref_spectra:  # reference vs itself: ratio exactly 1
-                        err_series = err_series.where(err_series.isna(), 0.0)
                     noise_used[spec_name] = {"target": (n_t, src_t), "reference": (n_r, src_r)}
 
                 if normalization_factor is not None:
@@ -725,6 +812,13 @@ def add_analysis_to_master(
 
     _print_noise_summary(noise_rows, ref_spectra, n_r, src_r, lod_sigma, noise, noise_ref)
 
+    # Chains with peaks per spectrum (before the alignment combines chains), used below
+    chain_codes = updated_df.index.get_level_values("chain_code").astype(str)
+    peak_chains = {
+        sp: set(chain_codes[updated_df[(sp, lab_1)].notna().to_numpy()])
+        for sp in [ref_spectra] + spectra_to_analyze if (sp, lab_1) in updated_df.columns
+    }
+
     # 5. Handle Alignment
     if align:
         if not sequences_dict:
@@ -740,6 +834,43 @@ def add_analysis_to_master(
         else:
             print(f"⚠️ Warning: seq_index {seq_index} out of range. Skipping alignment.")
 
+    # Peaks of the reference that are missing in a spectrum (broadened beyond detection or
+    # shifted too far): no CSP / ratio, but not the same as 'no data'. Plots and PyMOL
+    # mark them separately.
+    if (ref_spectra, lab_1) in updated_df.columns:
+        ref_present = updated_df[(ref_spectra, lab_1)].notna()
+        seq_num = pd.to_numeric(
+            pd.Series(updated_df.index.get_level_values("sequence_code"), index=updated_df.index),
+            errors="coerce",
+        )
+        no_common, constructs = [], []
+        for spec_name in spectra_to_analyze:
+            if (spec_name, lab_1) in updated_df.columns:
+                present = updated_df[(spec_name, lab_1)].notna()
+                missing = ref_present & ~present
+                if present.any() and not (ref_present & present).any():
+                    # no residue in common (other chain / construct / numbering): nothing
+                    # can be compared, so the peaks did not 'disappear'
+                    no_common.append(spec_name)
+                    missing[:] = False
+                elif present.any() and not (peak_chains.get(spec_name, set())
+                                            & peak_chains.get(ref_spectra, set())):
+                    # other chain than the reference (e.g. a fragment compared with the
+                    # full-length protein): only residues inside the numbering range of
+                    # its own peaks can have disappeared
+                    lo, hi = seq_num[present].min(), seq_num[present].max()
+                    if pd.notna(lo):
+                        missing &= seq_num.between(lo, hi)
+                        constructs.append(f"{spec_name} ({int(lo)}-{int(hi)})")
+                updated_df[("Not_Observed", spec_name)] = missing.astype(bool)
+        if constructs:
+            print("ℹ️ Other chain than the reference – 'not observed' only within the residue "
+                  f"range of their peaks: {', '.join(constructs)}")
+        if no_common:
+            print(f"⚠️ No residue in common with the reference {ref_spectra}: "
+                  f"{', '.join(map(str, no_common))} (other chain or numbering?). "
+                  "CSPs are only calculated between peaks of the same chain.")
+
     # 6. Add Metadata
     res_names = updated_df.index.get_level_values("residue_name")
     one_letter_codes = [get_one_letter(r) for r in res_names]
@@ -751,7 +882,7 @@ def add_analysis_to_master(
         ["Metadata"]
         + required_cols
         + ["CSPs", f"{int_prefix}Height", f"{int_prefix}Height_Err", f"{int_prefix}Height_LOD"]
-        + [f"{int_prefix}Volume"]
+        + [f"{int_prefix}Volume", "Not_Observed"]
     )
     present = set(updated_df.columns.get_level_values(0))
     existing_cats = [c for c in categories if c in present]
@@ -776,6 +907,7 @@ def add_analysis_to_master(
 
     if project_data.get("input_dir"):
         final_df.attrs["input_dir"] = Path(project_data["input_dir"])
+    final_df.attrs["reference_spectrum"] = ref_spectra
 
     # Settings shown in the plot legend (plot_nmr_metrics / plot_combined, show_info=True)
     final_df.attrs["analysis_settings"] = {
@@ -789,8 +921,14 @@ def add_analysis_to_master(
     print("\n--- Analysis Summary ---")
     print(f"Reference Spectrum: {ref_spectra}")
     if "CSPs" in present:
-        plotted_specs = list(final_df["CSPs"].columns)
-        print("Spectra Analyzed:\n  - " + "\n  - ".join(plotted_specs))
+        lines = []
+        for spec_name in final_df["CSPs"].columns:
+            n_lost = 0
+            if ("Not_Observed", spec_name) in final_df.columns:
+                n_lost = int(final_df[("Not_Observed", spec_name)].sum())
+            extra = f"   ({n_lost} peak(s) of the reference not observed)" if n_lost else ""
+            lines.append(f"{spec_name}{extra}")
+        print("Spectra Analyzed:\n  - " + "\n  - ".join(lines))
     else:
         print("Spectra Analyzed:   None (No CSPs calculated)")
     print("-------------------------------------------\n")

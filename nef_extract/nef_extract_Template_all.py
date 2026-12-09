@@ -88,6 +88,7 @@ if CSP_CALCULATION:
     ef.plot_nmr_metrics(
         analysis_1,
         ylim_csp=0.5,
+        cutoff="sigma",   # CSP threshold: "sigma" (per spectrum), "lowest" (same for all) or ppm, e.g. 0.02
         CSP=True,
         Int=True,
         Vol=False,
@@ -133,7 +134,8 @@ if DYNAMICS:
     ef.plot_relaxation_curves(t1)
     ef.plot_relaxation_rates(t1)
 
-    # hetNOE: sat = weaker/negative peaks, ref = all positive (values far above 1 -> swapped).
+    # hetNOE: sat = weaker/negative peaks, ref = all positive. Values far above 1 mean that
+    #         sat and ref are swapped (not corrected automatically: swap the numbers below).
     # Typical: folded ~0.7-0.85, flexible loops/termini and disordered proteins 0.5 to -1.
     # noise: (sat, ref) - the SD stored by CCPN in the NEF is used first, your numbers only
     #        for spectra without one (CCPN Estimate Noise -> 'SD', not the 'Noise Level')

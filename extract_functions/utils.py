@@ -162,6 +162,18 @@ META_IN = ["chain_code_1", "sequence_code_1", "residue_name_1"]
 META_OUT = ["chain_code", "sequence_code", "residue_name"]
 
 
+AMIDE_H = {"H", "HN"}
+
+
+def _backbone_amide(df):
+    """True for peaks assigned to the backbone amide (one dimension H/HN, one N)."""
+    atom_cols = [c for c in df.columns if re.fullmatch(r"atom_name_\d+", str(c))]
+    if not atom_cols:
+        return pd.Series(False, index=df.index)
+    atoms = df[atom_cols].astype(str).apply(lambda col: col.str.strip())
+    return atoms.isin(AMIDE_H).any(axis=1) & atoms.eq("N").any(axis=1)
+
+
 def index_peaklist(df, data_cols=None, name=None, warn_duplicates=True):
     """
     Converts a raw NEF peak list into a DataFrame indexed by
@@ -169,7 +181,10 @@ def index_peaklist(df, data_cols=None, name=None, warn_duplicates=True):
 
     - Unassigned peaks get their peak_id as sequence code.
     - Sequence codes are cast to int where possible.
-    - Only the first peak per residue is kept (a warning is printed).
+    - One peak per residue is kept: the backbone amide peak (H/N) if one is assigned,
+      otherwise the first peak. Side-chain peaks on the same residue (Trp HE1/NE1,
+      Asn/Gln HD2x/ND2, Arg HE/NE) can therefore never replace the backbone peak.
+      A warning is printed if peaks were dropped.
 
     Args:
         df (pd.DataFrame): A peak list from extract_all_nef_data.
@@ -182,6 +197,8 @@ def index_peaklist(df, data_cols=None, name=None, warn_duplicates=True):
         data_cols = ["peak_id", "volume", "height", "position_1", "position_2"]
 
     temp_df = df.copy()
+    temp_df["_backbone"] = _backbone_amide(temp_df).to_numpy()
+    temp_df["_order"] = np.arange(len(temp_df))
 
     # Standardize metadata
     for m in META_IN:
@@ -201,14 +218,26 @@ def index_peaklist(df, data_cols=None, name=None, warn_duplicates=True):
     temp_df = temp_df.dropna(subset=["sequence_code_1"])
     temp_df["sequence_code_1"] = temp_df["sequence_code_1"].apply(make_int_if_possible)
 
-    temp_df = temp_df.set_index(META_IN)[[c for c in data_cols if c in temp_df.columns]]
+    keep_cols = [c for c in data_cols if c in temp_df.columns]
+    temp_df = temp_df.set_index(META_IN)[keep_cols + ["_backbone", "_order"]]
     temp_df.index.names = META_OUT
 
-    dup = temp_df.index.duplicated(keep="first")
-    if dup.any() and warn_duplicates:
+    # Backbone peaks first (stable: otherwise the original order), keep one per residue
+    first_in_list = ~temp_df.index.duplicated(keep="first")
+    ranked = temp_df.sort_values(["_backbone", "_order"], ascending=[False, True], kind="stable")
+    ranked = ranked[~ranked.index.duplicated(keep="first")].sort_values("_order")
+
+    n_dropped = len(temp_df) - len(ranked)
+    if n_dropped and warn_duplicates:
         label = f"'{name}'" if name else "Peak list"
         print(
-            f"⚠️ {label}: {dup.sum()} additional peak(s) on an already used residue "
-            "(e.g. side chains) – only the first peak per residue is kept."
+            f"⚠️ {label}: {n_dropped} additional peak(s) on an already used residue "
+            "(e.g. side chains) – one peak per residue is kept (the backbone H/N peak "
+            "if assigned, else the first)."
         )
-    return temp_df[~dup]
+        replaced = ranked[~ranked["_order"].isin(temp_df.loc[first_in_list, "_order"])]
+        if len(replaced):
+            labels = [residue_label(r, s) for _, s, r in replaced.index]
+            print(f"   ℹ️ Backbone peak used instead of an earlier (side-chain) peak for: "
+                  f"{', '.join(labels)}")
+    return ranked[keep_cols]

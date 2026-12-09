@@ -70,6 +70,7 @@ analysis_1 = ef.add_analysis_to_master(
 ef.plot_nmr_metrics(
     analysis_1,
     ylim_csp=0.5,
+    cutoff="sigma",   # CSP threshold: "sigma" (per spectrum), "lowest" (same for all) or ppm, e.g. 0.02
     CSP=True,
     Int=True,
     Vol=False,

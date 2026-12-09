@@ -7,6 +7,7 @@ import numpy as np
 from pathlib import Path
 import matplotlib.pyplot as plt
 
+from .csp import csp_threshold
 from .utils import get_one_letter, natural_sort_order
 
 # =============================================================================
@@ -72,6 +73,9 @@ PLOT_STYLES = {
         "color_int": "tab:orange",
         "color_vol": "tab:red",
         "color_below_lod": "0.7",      # grey bars: ratio below the detection limit (≈ 0)
+        "color_not_observed": "tab:purple",  # marker: peak in the reference, missing here
+        "marker_not_observed": "x",
+        "marker_size_not_observed": 25,
 
         # --- Colours: dynamics ---
         "color_rate": "tab:blue",      # R1, R2 (s^-1)
@@ -340,6 +344,98 @@ def _ratio_noise(analysis_df, category, spec_name):
     return err, lod
 
 
+def _not_observed(analysis_df, spec_name):
+    """True where the peak is in the reference but missing in this spectrum (or None)."""
+    col = analysis_df.get(("Not_Observed", spec_name))
+    if col is None:
+        return None
+    mask = col.fillna(False).astype(bool).to_numpy()
+    return mask if mask.any() else None
+
+
+def _mark_not_observed(ax, x, mask):
+    """Marker just above the x-axis for peaks that disappeared; returns the legend entry."""
+    from matplotlib.lines import Line2D
+
+    if mask is None:
+        return []
+    st = _style()
+    ax.scatter(
+        np.asarray(x, dtype=float)[mask], np.full(int(mask.sum()), 0.03),
+        transform=ax.get_xaxis_transform(), marker=st["marker_not_observed"],
+        s=st["marker_size_not_observed"], color=st["color_not_observed"],
+        linewidths=1.2, zorder=5, clip_on=False,
+    )
+    return [Line2D([], [], linestyle="none", marker=st["marker_not_observed"],
+                   color=st["color_not_observed"], label="not observed (only in reference)")]
+
+
+_MIN_RESIDUES_LOWEST = 20  # spectra with fewer CSPs give no stable σ₀ for cutoff="lowest"
+
+
+def _lowest_csp_cutoff(analysis_df, cutoff_sigma):
+    """
+    cutoff="lowest": σ₀ (sigma clipping) of every CSP spectrum of the analysis, printed as
+    a table; the smallest one is used for all spectra. Real shifts can only raise σ₀, so
+    the least perturbed spectrum gives the best noise estimate. Returns (value, label).
+    """
+    rows = []
+    for spec_name in analysis_df["CSPs"].columns:
+        res = csp_threshold(analysis_df[("CSPs", spec_name)], sigma=cutoff_sigma, details=True)
+        n = res["n_used"] + res["n_excluded"]
+        rows.append((spec_name, res["threshold"], n))
+    usable = [r for r in rows if r[2] >= _MIN_RESIDUES_LOWEST and np.isfinite(r[1]) and r[1] > 0]
+    if not usable:
+        print(f"⚠️ cutoff='lowest': no spectrum with at least {_MIN_RESIDUES_LOWEST} CSPs – no line.")
+        return None, None
+    best = min(usable, key=lambda r: r[1])
+
+    width = max(len(str(r[0])) for r in rows)
+    print(f"\n📏 CSP thresholds ({cutoff_sigma:g}σ₀, sigma clipping) – the lowest is used for all:")
+    for spec_name, value, n in rows:
+        if (spec_name, value, n) == best:
+            mark = "  <- used for all"
+        elif n < _MIN_RESIDUES_LOWEST:
+            mark = f"  (only {n} CSPs, not used)"
+        else:
+            mark = ""
+        print(f"   {str(spec_name).ljust(width)}  {value:.4f} ppm{mark}")
+    return best[1], f"threshold {best[1]:.3f} ppm ({cutoff_sigma:g}σ₀ of {best[0]})"
+
+
+def _csp_cutoff_line(ax, analysis_df, spec_name, values, cutoff, cutoff_sigma, label=None):
+    """Draws the CSP threshold (sigma clipping or fixed), prints and stores it.
+    ``label``: legend text for a fixed value (cutoff="lowest"). Returns the legend entry."""
+    from matplotlib.lines import Line2D
+
+    if cutoff is None:
+        return []
+    st = _style()
+    if label is not None:
+        value = float(cutoff)
+    elif isinstance(cutoff, str):
+        if cutoff.lower() != "sigma":
+            raise ValueError('cutoff must be "sigma", "lowest", a number (ppm) or None.')
+        res = csp_threshold(values, sigma=cutoff_sigma, details=True)
+        value = res["threshold"]
+        if not np.isfinite(value) or value <= 0:
+            print(f"ℹ️ CSP threshold {spec_name}: σ₀ = 0 (CSPs are 0) – no line.")
+            return []
+        label = f"threshold {value:.3f} ppm ({cutoff_sigma:g}σ₀)"
+        print(f"📏 CSP threshold {spec_name}: {value:.4f} ppm = {cutoff_sigma:g}σ₀ "
+              f"(sigma clipping, {res['n_excluded']} residue(s) > 3σ left out)")
+    else:
+        value = float(cutoff)
+        label = f"threshold {value:g} ppm"
+    analysis_df.attrs.setdefault("csp_threshold", {})[spec_name] = value
+
+    n_above = int(np.sum(np.asarray(values, dtype=float) > value))
+    ax.axhline(y=value, color=st["cutoff_color"], linestyle=st["cutoff_style"],
+               linewidth=st["cutoff_width"])
+    return [Line2D([], [], color=st["cutoff_color"], linestyle=st["cutoff_style"],
+                   linewidth=st["cutoff_width"], label=f"{label}: {n_above} above")]
+
+
 def _below_lod(values, lod):
     """True where a ratio is negative or (if known) below its detection limit."""
     values = np.asarray(values, dtype=float)
@@ -479,7 +575,8 @@ def get_nmr_plot_config(
 @_styled
 def plot_nmr_metrics(
     analysis_df,
-    cutoff=0.01,
+    cutoff="sigma",
+    cutoff_sigma=1.0,
     ylim_csp=None,
     ylim_ratio=1.1,
     output_dir=None,
@@ -503,8 +600,25 @@ def plot_nmr_metrics(
     Args:
         analysis_df (pd.DataFrame):
             The master analysis DataFrame containing calculated metrics and metadata.
-        cutoff (float, optional):
-            Y-value for a horizontal threshold line drawn on CSP plots. Defaults to 0.01.
+        cutoff ("sigma", "lowest", float or None, optional):
+            Significance threshold line in the CSP plots.
+            "sigma" (default): iterative sigma clipping per spectrum (Schumann et al. 2007,
+            see ``csp_threshold``): CSPs above 3σ are left out and σ is recalculated
+            until nothing changes; the line is at ``cutoff_sigma`` · σ₀. With the robust
+            start (median) strong shifts do not raise the threshold, also if up to about
+            half of the residues shift.
+            "lowest": σ₀ of every spectrum of the analysis is printed as a table and the
+            smallest one is used for all spectra (spectra with fewer than 20 CSPs are not
+            used). Real shifts can only raise σ₀ (many small shifts are not clipped), so
+            the least perturbed spectrum is the best noise estimate, and all spectra are
+            compared with the same line. Only for spectra measured under the same
+            conditions (same protein, concentration, number of scans).
+            A number: fixed threshold in ppm (e.g. 0.05, or the CSP between two reference
+            spectra if most residues shift). None: no line.
+            The value is printed, shown in the legend and stored in
+            ``analysis_df.attrs["csp_threshold"]`` ({spectrum: ppm}).
+        cutoff_sigma (float, optional):
+            Multiple of σ₀ for cutoff="sigma" / "lowest". Defaults to 1 (2 is stricter).
         ylim_csp (float, optional):
             Maximum y-axis limit for CSP plots. Defaults to None.
         ylim_ratio (float, optional):
@@ -531,7 +645,7 @@ def plot_nmr_metrics(
     bars below the detection limit (or negative) are grey: 0 within the noise.
     """
     st = _style()
-    levels = analysis_df.columns.levels[0]
+    levels = analysis_df.columns.get_level_values(0).unique()
     int_prefix = "Norm_" if "Norm_Height" in levels or "Norm_Volume" in levels else "Ratio_"
 
     config = get_nmr_plot_config(
@@ -539,6 +653,12 @@ def plot_nmr_metrics(
     )
 
     plot_x, x_axis_name = _get_x_axis_data(analysis_df)
+
+    # cutoff="lowest": one threshold for all spectra (smallest σ₀ of the analysis)
+    lowest_requested = isinstance(cutoff, str) and cutoff.lower() == "lowest"
+    lowest_value = lowest_label = None
+    if lowest_requested and CSP and "CSPs" in levels:
+        lowest_value, lowest_label = _lowest_csp_cutoff(analysis_df, cutoff_sigma)
 
     for category, settings in config.items():
         if not settings["active"] or category not in levels:
@@ -592,9 +712,22 @@ def plot_nmr_metrics(
                           "capthick": st["error_width"], "ecolor": st["error_color"]},
                 **_bar_kw(),
             )
-            if show_info and category != "CSPs":
-                _show_legend(ax, _info_entries(analysis_df, spec_name, below, err is not None,
-                                               raw=save_prefix.startswith("Orig_")))
+            lost = _mark_not_observed(ax, np.arange(len(y_vals)),
+                                      _not_observed(analysis_df, spec_name))
+            threshold = []
+            if category == "CSPs":
+                if lowest_label is not None:
+                    threshold = _csp_cutoff_line(ax, analysis_df, spec_name, y_arr,
+                                                 lowest_value, cutoff_sigma, lowest_label)
+                elif not lowest_requested:
+                    threshold = _csp_cutoff_line(ax, analysis_df, spec_name, y_arr, cutoff,
+                                                 cutoff_sigma)
+            if show_info:
+                handles = threshold + lost
+                if category != "CSPs":
+                    handles = _info_entries(analysis_df, spec_name, below, err is not None,
+                                            raw=save_prefix.startswith("Orig_")) + lost
+                _show_legend(ax, handles)
             _bar_axes(ax, plot_x, x_axis_name, current_ylabel, current_title)
 
             if current_ylim is not None:
@@ -605,10 +738,6 @@ def plot_nmr_metrics(
                 ax.set_ylim(bottom, current_ylim)
                 if bottom < 0:
                     _zero_line(ax)
-
-            if category == "CSPs":
-                ax.axhline(y=cutoff, color=st["cutoff_color"], linestyle=st["cutoff_style"],
-                           linewidth=st["cutoff_width"])
 
             _save_plot(fig, f"{save_prefix}_{spec_name}", analysis_df, output_dir, formats)
             _finish(fig, show_plot)
@@ -657,7 +786,7 @@ def plot_combined(
             File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
     """
     st = _style()
-    levels = analysis_df.columns.levels[0]
+    levels = analysis_df.columns.get_level_values(0).unique()
     if "CSPs" not in levels:
         print("Required data (CSPs) missing for combined plot.")
         return
@@ -763,8 +892,9 @@ def plot_combined(
                     (metric_settings["color"], metric_settings["label"]),
                 ]
             ]
+            lost = _mark_not_observed(ax1, ind, _not_observed(analysis_df, spec_name))
             if show_info:
-                handles += _info_entries(analysis_df, spec_name, below, err is not None)
+                handles += _info_entries(analysis_df, spec_name, below, err is not None) + lost
             # Free corner considering both bar series (CSP on ax1, attenuation on ax2);
             # the legend sits on ax2, otherwise the attenuation bars would cover it
             csp_top = df_plot["shifts"].to_numpy(dtype=float) / ax1.get_ylim()[1]

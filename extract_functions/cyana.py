@@ -9,10 +9,62 @@ from .utils import parse_sequence_code
 # =============================================================================
 
 
+def _chain_key(chain):
+    """Chain code as text ('A', 1.0 -> '1'); '' for missing or unassigned ('@-') chains."""
+    if pd.isna(chain):
+        return ""
+    try:
+        chain = str(int(float(chain)))
+    except (TypeError, ValueError):
+        chain = str(chain).strip()
+    return "" if chain.startswith("@") else chain
+
+
+def _chain_numbers(df, chain_col, seq_col):
+    """Yields (chain, residue number) of every row (only numeric residue numbers)."""
+    if chain_col not in df.columns or seq_col not in df.columns:
+        return
+    for chain, seq in zip(df[chain_col], df[seq_col]):
+        num = parse_sequence_code(seq)
+        chain = _chain_key(chain)
+        if chain and pd.notna(num):
+            yield chain, int(num)
+
+
+def _chain_ranges(pairs, ranges=None):
+    """{chain: (min, max)} of (chain, number) pairs, in order of appearance."""
+    ranges = {} if ranges is None else ranges
+    for chain, num in pairs:
+        lo, hi = ranges.get(chain, (num, num))
+        ranges[chain] = (min(lo, num), max(hi, num))
+    return ranges
+
+
+def _overlapping(ranges):
+    """True if at least two chains share residue numbers."""
+    chains = list(ranges)
+    return any(
+        ranges[a][0] <= ranges[b][1] and ranges[b][0] <= ranges[a][1]
+        for i, a in enumerate(chains) for b in chains[i + 1:]
+    )
+
+
+def _peak_pairs(df):
+    """(chain, number) of every assigned dimension of a peak list."""
+    dims = len(df.attrs.get("dimensions", [])) or 1
+    for i in range(1, dims + 1):
+        yield from _chain_numbers(df, f"chain_code_{i}", f"sequence_code_{i}")
+
+
+_CHAIN_HINT = ("CYANA has no chain codes: for a joint calculation renumber the chains "
+               "(e.g. in CCPN) so that they do not overlap.")
+
+
 def export_cyana_seq(sequences_dict, output_dir="results/cyana_export"):
     """
     Exports protein sequence to CYANA .seq format.
     Format: <RES_NAME> <SEQ_NUM>
+    Warns if a file contains several chains with the same residue numbers.
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -25,6 +77,10 @@ def export_cyana_seq(sequences_dict, output_dir="results/cyana_export"):
                 num = str(row.get("sequence_code", "")).strip()
                 if res and num and num != "nan":
                     f.write(f"{res} {num}\n")
+
+        if _overlapping(_chain_ranges(_chain_numbers(df, "chain_code", "sequence_code"))):
+            print(f"ℹ️ {filename.name}: several chains with the same residue numbers – use the "
+                  f".seq file of one chain. {_CHAIN_HINT}")
 
     print(f"✅ Exported {len(sequences_dict)} .seq files to {output_dir}/")
 
@@ -133,6 +189,33 @@ def get_cyana_atom_name(atom_name, residue_name):
     return CYANA_ATOM_MAP.get(atm, atm)
 
 
+def _prot_lines(df):
+    """Lines of a CYANA .prot file (df with seq_num and cyana_atom)."""
+    # Conflict Logic: Concat standard (>0) first, then fill gaps with special
+    # Ensure 'i-1' math strings (like '3-1') are explicitly routed to the special dataframe
+    seq_txt = df["sequence_code"].astype(str)
+    is_math_string = seq_txt.str.contains("-", na=False) & ~seq_txt.str.startswith("-", na=False)
+
+    standard = df[(df["seq_num"] > 0) & ~is_math_string]
+    special = df[~df.index.isin(standard.index)]
+
+    # This drop_duplicates logic handles the (2 CA) vs (3-1 CA) conflict
+    merged = pd.concat([standard, special]).drop_duplicates(subset=["seq_num", "cyana_atom"])
+
+    def format_line(row, idx):
+        shift = f"{float(row.get('value', 0.0)):10.3f}"
+        err_val = row.get("value_uncertainty", np.nan)
+        if pd.notna(err_val) and str(err_val).strip() != "":
+            err = f"{float(err_val):8.3f}"
+        else:
+            err = "   0.000"
+        atom_name = f"{row.get('cyana_atom', ''):6}"
+        seq = f"{int(row.get('seq_num', 0)):10}"
+        return f"{str(idx + 1):5} {shift} {err} {atom_name} {seq}\n"
+
+    return [format_line(row, i) for i, (_, row) in enumerate(merged.iterrows())]
+
+
 def export_cyana_prot(shifts_dict, output_dir="results/cyana_export"):
     """
     Simplified CYANA .prot exporter using Pandas-native logic.
@@ -140,63 +223,47 @@ def export_cyana_prot(shifts_dict, output_dir="results/cyana_export"):
     2. Converts the CCPN i-1 nomenclature ('3-1' -> 2), without eval().
     3. Merges special/negative shifts only if (SeqNum, Atom) is missing.
     4. Uses get_cyana_atom_name() for nomenclature mapping.
+    5. Several chains with the same residue numbers in one shift list (e.g. different
+       constructs or a complex) get one file per chain, <list>_<chain>.prot, so no
+       shift is lost.
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    n_files = 0
     for name, df in shifts_dict.items():
         # 1. Row-wise cleaning: Remove any row where sequence_code starts '@'
         df = df[~df["sequence_code"].astype(str).str.startswith("@", na=False)].copy()
 
         # 2. Transform Sequence Codes: convert the i-1 nomenclature like '3-1' -> 2
+        chains = df["chain_code"] if "chain_code" in df.columns else pd.Series("", index=df.index)
         df["seq_num"] = df["sequence_code"].apply(parse_sequence_code)
         df = df.dropna(subset=["seq_num"])
+        df["_chain"] = chains.loc[df.index].apply(_chain_key)
 
         # 3. Transform Atom Names: Apply CYANA mapping via helper
-        def map_atom(row):
-            res = str(row.get("residue_name", ""))
-            atm = str(row.get("atom_name", ""))
-            return get_cyana_atom_name(atm, res)
+        blank = pd.Series("", index=df.index)
+        df["cyana_atom"] = [
+            get_cyana_atom_name(str(atm), str(res))
+            for atm, res in zip(df.get("atom_name", blank), df.get("residue_name", blank))
+        ]
 
-        df["cyana_atom"] = df.apply(map_atom, axis=1)
+        # 4. One file, or one file per chain if chains share residue numbers
+        ranges = _chain_ranges(zip(df["_chain"], df["seq_num"].astype(int)))
+        if _overlapping(ranges):
+            # rows without chain code keep the name of the shift list
+            files = {f"{name}_{c}" if c else name: df[df["_chain"] == c] for c in ranges}
+            print(f"ℹ️ Shift list '{name}': chains {', '.join(ranges)} share residue numbers "
+                  f"– one .prot file per chain. {_CHAIN_HINT}")
+        else:
+            files = {name: df}
 
-        # 4. Conflict Logic: Concat standard (>0) first, then fill gaps with special
-        # Ensure 'i-1' math strings (like '3-1') are explicitly routed to the special dataframe
-        is_math_string = df["sequence_code"].astype(str).str.contains("-", na=False) & ~df[
-            "sequence_code"
-        ].astype(str).str.startswith("-", na=False)
+        for file_name, part in files.items():
+            with open(out_path / f"{file_name}.prot", "w") as f:
+                f.writelines(_prot_lines(part))
+            n_files += 1
 
-        standard = df[(df["seq_num"] > 0) & ~is_math_string].copy()
-        special = df[~df.index.isin(standard.index)].copy()
-
-        # This drop_duplicates logic handles the (2 CA) vs (3-1 CA) conflict
-        merged = pd.concat([standard, special]).drop_duplicates(subset=["seq_num", "cyana_atom"])
-
-        # 5. Define final string output format
-        def format_line(row, idx):
-            # Safe extraction using .get() to prevent KeyErrors if a column is entirely missing
-            shift_val = row.get("value", 0.0)
-            shift = f"{float(shift_val):10.3f}"
-
-            # Check for value_err safely
-            err_val = row.get("value_uncertainty", np.nan)
-            if pd.notna(err_val) and str(err_val).strip() != "":
-                err = f"{float(err_val):8.3f}"
-            else:
-                err = "   0.000"
-
-            atom_name = f"{row.get('cyana_atom', ''):6}"
-            seq = f"{int(row.get('seq_num', 0)):10}"
-
-            return f"{str(idx+1):5} {shift} {err} {atom_name} {seq}\n"
-
-        # 6. Write to file
-        output_lines = [format_line(row, i) for i, (_, row) in enumerate(merged.iterrows())]
-
-        with open(out_path / f"{name}.prot", "w") as f:
-            f.writelines(output_lines)
-
-    print(f"✅ Exported {len(shifts_dict)} .prot files to {output_dir}/")
+    print(f"✅ Exported {n_files} .prot files to {output_dir}/")
 
 
 def generate_xeasy_header(spectrum_type, dimensions):
@@ -284,6 +351,7 @@ def export_cyana_peaks(peak_dict, output_dir="results/cyana_export"):
     """
     Exports every peak list to CYANA / XEASY .peaks format (volume, or the height if
     there is no volume; CCPN peak id as peak number). Keeps the dimension order of the NEF.
+    Warns if a peak list assigns several chains with the same residue numbers.
     """
 
     out_path = Path(output_dir)
@@ -364,6 +432,10 @@ def export_cyana_peaks(peak_dict, output_dir="results/cyana_export"):
             line = f"{pid}{pos_str}1 U   {vol_str} 0.000000E+00 e 0  {assign_str}".strip()
             lines.append(line)
 
+        if _overlapping(_chain_ranges(_peak_pairs(df))):
+            print(f"⚠️ Peak list '{name}': assignments to several chains with the same residue "
+                  f"numbers – CYANA cannot tell them apart. {_CHAIN_HINT}")
+
         file_path = out_path / f"{name.replace(' ', '_').replace('/', '_')}.peaks"
         with open(file_path, "w") as f:
             f.write(header)
@@ -377,6 +449,7 @@ def export_cyana_peaks(peak_dict, output_dir="results/cyana_export"):
 def export_cyana_project(sequences_dict, shifts_dict, peak_dict, output_dir):
     """
     Wrapper to export all CYANA files to the specific project directory at once.
+    Chains of one shift list that share residue numbers get their own .prot files.
     """
     print("\n--- Exporting to CYANA ---")
     export_cyana_seq(sequences_dict, output_dir=output_dir)

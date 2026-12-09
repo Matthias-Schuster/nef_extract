@@ -13,24 +13,51 @@ from .utils import is_unassigned
 RAMP_COLORS = ["blue", "white", "orange", "red"]
 
 
-def _style_pymol_object(cmd, obj_name, lo, hi, data_resi=None, putty=True):
+def _chain_sel(chain):
+    """PyMOL selection of a chain ('' = blank chain id)."""
+    return f"chain {chain}" if str(chain).strip() else 'chain ""'
+
+
+def _resi_sel(numbers):
+    """PyMOL residue selection, e.g. 'resi 1+2+\\-3' (negative numbers escaped)."""
+    return "resi " + "+".join(str(n).replace("-", "\\-") for n in numbers)
+
+
+def _style_pymol_object(cmd, obj_name, lo, hi, grey_sel=None, putty=True):
     """Colours an object by its B-factor (blue-white-orange-red), optionally as putty.
 
-    data_resi: residue numbers with data (dynamics only); all others are coloured grey.
+    grey_sel: PyMOL selection (inside the object) that is coloured grey, e.g. residues
+    without dynamics data or chains that were not mapped.
     """
     cmd.show_as("cartoon", obj_name)
     cmd.spectrum("b", "blue_white_orange_red", selection=obj_name, minimum=lo, maximum=hi)
-
-    # Residues without dynamics data (or with a failed fit) are shown in grey
-    if data_resi is not None:
-        if data_resi:
-            resi = "+".join(str(n).replace("-", "\\-") for n in data_resi)
-            cmd.color("grey70", f"{obj_name} and not resi {resi}")
-        else:
-            cmd.color("grey70", obj_name)
-
+    if grey_sel:
+        cmd.color("grey70", f"{obj_name} and ({grey_sel})")
     if putty:
         cmd.cartoon("putty", obj_name)
+
+
+def _target_chains(pdb_chains, nef_chains, chain):
+    """
+    Which PDB chain every NEF chain is mapped onto ({nef chain: pdb chain}), or None if
+    the structure has only one chain (then residue numbers alone are used, as before).
+    """
+    if chain is not None:
+        if str(chain) not in pdb_chains:
+            raise ValueError(f"chain '{chain}' is not in the structure (chains: "
+                             f"{', '.join(pdb_chains)}).")
+        return {c: str(chain) for c in nef_chains}
+    if len(pdb_chains) <= 1:
+        return None
+    same = {c: c for c in nef_chains if c in pdb_chains}
+    if same:
+        print(f"ℹ️ Structure with chains {', '.join(pdb_chains)}: mapping NEF chain(s) "
+              f"{', '.join(same)} onto the PDB chain(s) with the same name.")
+        return same
+    print(f"⚠️ Structure with chains {', '.join(pdb_chains)}, but the NEF chain(s) "
+          f"{', '.join(nef_chains)} have other names – mapping onto chain {pdb_chains[0]}. "
+          "Use chain='...' for another chain.")
+    return {c: pdb_chains[0] for c in nef_chains}
 
 
 def csp_to_pdb(
@@ -44,6 +71,8 @@ def csp_to_pdb(
     Dyn=True,
     min_val=None,
     combined=True,
+    chain=None,
+    common_scale=True,
 ):
     """
     Maps NMR metrics (CSPs, Intensity, Volume, or R1/R2/hetNOE) onto a structure,
@@ -54,7 +83,8 @@ def csp_to_pdb(
             The master analysis DataFrame containing the metrics to map.
         pdb (str or Path):
             The structure file to map onto. If a simple filename is provided
-            (e.g., "input.pdb"), it automatically searches the project's 'input' folder.
+            (e.g., "input.pdb" or "ASF1A/input.pdb"), it is searched in the project's
+            'input' folder.
         output_dir (str or Path, optional):
             Directory to save the structures. If None, automatically reads from DataFrame.
         max_val (float, optional):
@@ -74,6 +104,15 @@ def csp_to_pdb(
             ``<analysis_name>_combined.pse``. Each spectrum is a group (putty structure,
             plain cartoon and its own colour scale); only the first one with data is
             visible, toggle the others in the object panel. Defaults to True.
+        chain (str, optional):
+            PDB chain to map onto. Default: a structure with one chain is used as it is;
+            with several chains the NEF chain codes are matched to the PDB chain names,
+            otherwise the first chain is used (with a message). Other chains are grey.
+        common_scale (bool, optional):
+            True (default): all spectra of one metric (e.g. all CSPs of this analysis)
+            get the same colour scale (0 to the largest value of all spectra), so the
+            sessions can be compared. False: every spectrum is scaled to its own maximum.
+            Ignored if ``max_val`` is given.
     """
 
     from Bio.PDB import MMCIFParser, PDBIO
@@ -151,7 +190,7 @@ def csp_to_pdb(
         cat for cat, s in config.items() if s["active"] and cat in analysis_df.columns.levels[0]
     ]
 
-    # (obj_name, pdb file, lo, hi, data_resi) of every saved session, for the combined one
+    # (obj_name, pdb file, lo, hi, grey selection) of every saved session, for the combined one
     mapped = []
 
     try:
@@ -181,30 +220,47 @@ def csp_to_pdb(
             is_unassigned(r) for r in analysis_df.index.get_level_values("residue_name")
         ]
         seq_codes[unassigned_rows] = np.nan
+        res_names = analysis_df.index.get_level_values("residue_name")
+        nef_chain_col = [str(c) for c in analysis_df.index.get_level_values("chain_code")]
 
-        # --- FAILSAFE 3: Residue Mapping Overlap ---
+        # --- FAILSAFE 3: Chains and residue mapping overlap ---
         try:
             temp_check = PandasPdb().read_pdb(working_pdb)
-
-            # 1. Extract PDB (Number, Name) pairs
             pdb_df = temp_check.df["ATOM"]
-            pdb_residues = set(zip(pdb_df["residue_number"], pdb_df["residue_name"].str.upper()))
+            pdb_chains = sorted(pdb_df["chain_id"].astype(str).unique())
+            nef_chains = list(dict.fromkeys(
+                c for c, n in zip(nef_chain_col, seq_codes) if pd.notna(n)
+            ))
+            chain_map = _target_chains(pdb_chains, nef_chains, chain)
 
-            # 2. Extract DataFrame (Number, Name) pairs, only for numbered (assigned) residues
+            # Mapping key of every DataFrame row: (pdb chain, number) or number; None = not mapped
+            if chain_map is None:
+                row_keys = [int(n) if pd.notna(n) else None for n in seq_codes]
+                pdb_keys = pdb_df["residue_number"].tolist()
+            else:
+                row_keys = [
+                    (chain_map[c], int(n)) if pd.notna(n) and c in chain_map else None
+                    for c, n in zip(nef_chain_col, seq_codes)
+                ]
+                pdb_keys = list(zip(pdb_df["chain_id"].astype(str), pdb_df["residue_number"]))
+
+            # Overlap check with residue names (numbering AND residue type)
+            pdb_residues = set(zip(pdb_keys, pdb_df["residue_name"].str.upper()))
             df_residues = {
-                (int(n), str(r).upper())
-                for n, r in zip(seq_codes, analysis_df.index.get_level_values("residue_name"))
-                if pd.notna(n)
+                (k, str(r).upper()) for k, r in zip(row_keys, res_names) if k is not None
             }
-            n_skipped = int(seq_codes.isna().sum())
+            n_skipped = sum(k is None for k in row_keys)
             if n_skipped:
-                print(f"ℹ️ {n_skipped} rows without a numeric residue number are not mapped.")
+                print(f"ℹ️ {n_skipped} rows without a numeric residue number (or of another "
+                      "chain) are not mapped.")
 
-            # 3. Calculate the intersection of the tuples
             overlap = pdb_residues.intersection(df_residues)
 
-            pdb_nums = {res[0] for res in pdb_residues}
-            df_nums = {res[0] for res in df_residues}
+            def num(k):
+                return k[1] if isinstance(k, tuple) else k
+
+            pdb_nums = {num(k) for k, _ in pdb_residues}
+            df_nums = {num(k) for k, _ in df_residues}
 
             if not overlap:
                 pdb_range = f"{min(pdb_nums)}-{max(pdb_nums)}" if pdb_nums else "N/A"
@@ -215,78 +271,130 @@ def csp_to_pdb(
                 return
 
             elif len(overlap) < len(df_residues):
+                unmapped_nums = sorted(num(k) for k, _ in df_residues - overlap)
                 print(
-                    f"❌ Error: Incomplete mapping! Only {len(overlap)} of "
-                    f"{len(df_residues)} DataFrame residues matched the PDB."
+                    f"⚠️ Warning: only {len(overlap)} of {len(df_residues)} DataFrame residues "
+                    "match the structure (number and residue type); the others are not "
+                    f"coloured: {unmapped_nums}"
                 )
-                unmapped_nums = sorted(res[0] for res in df_residues - overlap)
-                print(f"   Unmapped DF Residue Numbers: {unmapped_nums}")
             else:
                 print(f"✅ Successfully mapped all {len(overlap)} DataFrame residues to the PDB.")
 
+        except ValueError as e:
+            print(f"❌ {e}")
+            return
         except Exception as e:
             print(f"❌ Failed to parse structure for safety check: {e}")
             return
+
+        mapped_chains = sorted(set(chain_map.values())) if chain_map else []
+        other_chains_sel = (
+            "not (" + " or ".join(_chain_sel(c) for c in mapped_chains) + ")"
+            if mapped_chains and len(mapped_chains) < len(pdb_chains) else None
+        )
+        valid_rows = np.array([k is not None for k in row_keys])
 
         # --- 4. THE MAPPING LOOP ---
         for category in active_metrics:
             settings = config[category]
             prefix = settings["prefix"]
             is_dyn = settings.get("dynamics", False)
-            spec_list = settings.get("columns", analysis_df[category].columns)
+            spec_list = list(settings.get("columns", analysis_df[category].columns))
+
+            # Values to map per spectrum (attenuation for intensities, failed fits removed)
+            values = {}
+            for spec_name in spec_list:
+                raw_values = analysis_df[(category, spec_name)].astype(float)
+                if settings["calc_attenuation"]:
+                    # negative ratios are noise of fully broadened peaks -> I/I0 = 0
+                    raw_values = 1.0 - raw_values.clip(lower=0)
+                if is_dyn and ("Fit", "fit_ok") in analysis_df.columns:
+                    ok = analysis_df[("Fit", "fit_ok")].fillna(False).astype(bool)
+                    raw_values = raw_values.where(ok)
+                values[spec_name] = raw_values
+
+            # One colour scale for all spectra of this metric (comparable sessions)
+            common_hi = None
+            if common_scale and max_val is None and not is_dyn and len(spec_list) > 1:
+                all_vals = np.concatenate([v.to_numpy()[valid_rows] for v in values.values()])
+                if np.isfinite(all_vals).any():
+                    common_hi = float(np.nanmax(all_vals))
+                    print(f"\n📏 Common colour scale for all {prefix} sessions: up to "
+                          f"{common_hi:.3f} (common_scale=False: one scale per spectrum)")
 
             for spec_name in spec_list:
                 label = (analysis_name or prefix) if is_dyn else spec_name
                 print(f"\n--- Mapping {prefix}: {label} ---")
                 try:
-                    # Extract data and convert to attenuation if necessary
-                    raw_values = analysis_df[(category, spec_name)].astype(float)
+                    map_values = values[spec_name]
                     if settings["calc_attenuation"]:
-                        # negative ratios are noise of fully broadened peaks -> I/I0 = 0
-                        map_values = 1.0 - raw_values.clip(lower=0)
                         print(f"   (Mapping attenuation: 1 - {prefix})")
-                    else:
-                        map_values = raw_values
 
-                    # Failed relaxation fits are not mapped
-                    if is_dyn and ("Fit", "fit_ok") in analysis_df.columns:
-                        ok = analysis_df[("Fit", "fit_ok")].fillna(False).astype(bool)
-                        map_values = map_values.where(ok)
+                    valid = valid_rows.copy()
+                    if is_dyn:
+                        valid &= map_values.notna().to_numpy()
+                    if not np.isfinite(map_values.to_numpy()[valid_rows]).any():
+                        print("   ⚠️ No values to map – skipped.")
+                        continue
 
                     # Handle scaling
                     if min_val is not None:
                         lo = float(min_val)
                     elif is_dyn:
-                        lo = float(np.nanmin(map_values.values))
+                        lo = float(np.nanmin(map_values.to_numpy()[valid]))
                     else:
                         lo = 0.0
                     if max_val is not None:
                         max_scaling = float(max_val)
+                    elif common_hi is not None:
+                        max_scaling = common_hi
                     else:
-                        max_scaling = float(np.nanmax(map_values.values))
-                    mode = "manual" if max_val is not None or min_val is not None else "automatic"
+                        max_scaling = float(np.nanmax(map_values.to_numpy()[valid_rows]))
+                    mode = ("manual" if max_val is not None or min_val is not None
+                            else "common" if common_hi is not None else "automatic")
                     print(f"📏 Using {mode} scale: {lo:.3f} to {max_scaling:.3f}")
 
                     ppdb = PandasPdb().read_pdb(working_pdb)
-                    valid = seq_codes.notna().to_numpy()
-                    if is_dyn:
-                        valid = valid & map_values.notna().to_numpy()
-                    metric_dict = dict(
-                        zip(seq_codes[valid].astype(int), np.asarray(map_values)[valid])
-                    )
+                    metric_dict = {
+                        k: v for k, v, ok in zip(row_keys, map_values.to_numpy(), valid) if ok
+                    }
 
                     # Map and fill missing residues. For CSPs/intensities with 0.0; for dynamics
                     # with the scale minimum (thin putty), they are coloured grey further below.
                     # A far-off placeholder would distort PyMOL's putty scaling (mean/stdev of b).
                     missing_b = lo if is_dyn else 0.0
-                    ppdb.df["ATOM"]["b_factor"] = (
-                        ppdb.df["ATOM"]["residue_number"].map(metric_dict).fillna(missing_b)
-                    )
+                    atoms = ppdb.df["ATOM"]
+                    if chain_map is None:
+                        keys = atoms["residue_number"]
+                    else:
+                        keys = pd.Series(
+                            list(zip(atoms["chain_id"].astype(str), atoms["residue_number"])),
+                            index=atoms.index,
+                        )
+                    atoms["b_factor"] = keys.map(metric_dict).fillna(missing_b)
 
                     # File names: keep '-' and '.', e.g. 'ASF1A_MYC_2-33'
                     safe_name = re.sub(r"[^A-Za-z0-9_.\-]+", "_", str(label)).strip("_")
                     final_pdb = out_path / f"{prefix}_{safe_name}.pdb"
                     ppdb.to_pdb(str(final_pdb))
+
+                    # Grey: residues without dynamics data and chains that were not mapped
+                    grey_sel = other_chains_sel
+                    if is_dyn:
+                        data_keys = [k for k, v in metric_dict.items() if pd.notna(v)]
+                        if not data_keys:
+                            grey_sel = "all"
+                        elif chain_map is None:
+                            grey_sel = f"not {_resi_sel(sorted(data_keys))}"
+                        else:
+                            per_chain = {}
+                            for c, n in data_keys:
+                                per_chain.setdefault(c, []).append(n)
+                            data_sel = " or ".join(
+                                f"({_chain_sel(c)} and {_resi_sel(sorted(ns))})"
+                                for c, ns in per_chain.items()
+                            )
+                            grey_sel = f"not ({data_sel})"
 
                     # --- 5. PyMOL Logic ---
                     cmd.reinitialize()
@@ -295,13 +403,12 @@ def csp_to_pdb(
                     # PyMOL object names: only letters, digits and '_'. Characters like
                     # '(', ')' or '-' break the selection parser ('Invalid selection name').
                     obj_name = re.sub(r"\W+", "_", f"{prefix}_{safe_name}").strip("_")
-                    data_resi = sorted(int(n) for n in metric_dict) if is_dyn else None
 
                     cmd.load(str(final_pdb), obj_name)
                     cmd.copy("Cartoon_Obj", obj_name)
-                    _style_pymol_object(cmd, obj_name, lo, max_scaling, data_resi)
+                    _style_pymol_object(cmd, obj_name, lo, max_scaling, grey_sel)
                     _style_pymol_object(
-                        cmd, "Cartoon_Obj", lo, max_scaling, data_resi, putty=False
+                        cmd, "Cartoon_Obj", lo, max_scaling, grey_sel, putty=False
                     )
 
                     cmd.ramp_new(
@@ -314,7 +421,7 @@ def csp_to_pdb(
                     pse_filename = out_path / f"{prefix}_{safe_name}.pse"
                     cmd.save(str(pse_filename))
                     print(f"   ✅ Saved session: {pse_filename.name}")
-                    mapped.append((obj_name, final_pdb, lo, max_scaling, data_resi))
+                    mapped.append((obj_name, final_pdb, lo, max_scaling, grey_sel))
                 except Exception as e:
                     # One failing spectrum should not stop the remaining ones
                     print(f"   ❌ Mapping failed for '{label}': {e}")
@@ -343,7 +450,7 @@ def _save_combined_session(cmd, mapped, pse_filename):
     Every spectrum becomes a group <obj> with the putty structure <obj>_struct, a plain
     cartoon copy <obj>_cartoon and its colour scale <obj>_Scale, coloured with the same
     scale as in its single session.
-    Only the first group with data is enabled (not the all-zero reference spectrum).
+    Only the first group with data is enabled.
     """
     print(f"\n--- Combined session: {len(mapped)} structures ---")
     cmd.reinitialize()
@@ -351,14 +458,14 @@ def _save_combined_session(cmd, mapped, pse_filename):
 
     shown = next((m[0] for m in mapped if m[3] > m[2]), mapped[0][0])
 
-    for obj_name, pdb_file, lo, hi, data_resi in mapped:
+    for obj_name, pdb_file, lo, hi, grey_sel in mapped:
         struct = f"{obj_name}_struct"
         cartoon = f"{obj_name}_cartoon"
         ramp = f"{obj_name}_Scale"
         cmd.load(str(pdb_file), struct)
         cmd.copy(cartoon, struct)
-        _style_pymol_object(cmd, struct, lo, hi, data_resi)
-        _style_pymol_object(cmd, cartoon, lo, hi, data_resi, putty=False)
+        _style_pymol_object(cmd, struct, lo, hi, grey_sel)
+        _style_pymol_object(cmd, cartoon, lo, hi, grey_sel, putty=False)
         cmd.ramp_new(ramp, "none", range=[lo, hi], color=RAMP_COLORS)
         cmd.group(obj_name, f"{struct} {cartoon} {ramp}")
         if obj_name != shown:

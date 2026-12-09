@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from .csp import align_to_full_sequence
-from .utils import get_one_letter, index_peaklist, natural_sort_order
+from .utils import SpectrumList, get_one_letter, index_peaklist, natural_sort_order
 
 # =============================================================================
 # Relaxation (T1, T2, T1rho, ...) and heteronuclear NOE analysis
@@ -33,7 +33,7 @@ _DELAY_FACTORS = {"s": 1.0, "ms": 1e-3, "us": 1e-6}
 
 def _resolve_spectra(peaks_dict, spectra):
     """Converts spectrum indices (from the spectrum menu) to names."""
-    names = list(peaks_dict.keys())
+    names = SpectrumList(peaks_dict.keys())
     if spectra is None:
         return names
     if isinstance(spectra, (int, np.integer, str)):
@@ -271,8 +271,10 @@ def fit_relaxation(
             - 'duplicates': the spectral noise is estimated from the repeated delays
               (pooled over all peaks) and used as the point uncertainty of the fit.
             - 'fit': uncertainties from the fit residuals (covariance matrix).
-        noise (float, optional):
-            Known noise SD (same units as the peak heights) as uncertainty of every point.
+        noise (float, list or dict, optional):
+            Known noise SD (same units as the peak heights) as uncertainty of every point:
+            a number for all spectra, a list with one value per spectrum (same order as
+            ``spectra``) or a dict {spectrum name or menu number: SD}.
             Overrides ``error_method``. With repeated delays better leave it out: the
             duplicates also contain drift and peak-height errors, not only the noise.
             CCPN: Estimate Noise (EN) -> 'SD', not the 'Noise Level' (= mean + 3.5 SD).
@@ -337,32 +339,33 @@ def fit_relaxation(
     if error_method not in ("auto", "duplicates", "fit"):
         raise ValueError("error_method must be 'auto', 'duplicates' or 'fit'.")
     sigma_value, method_used = None, "fit"
+    given = _per_spectrum_noise(noise, spectra, peaks_dict)
     nef_noise = _nef_noise(peaks_dict, spectra) if use_nef_noise else {}
-    if nef_noise:
-        per_spec = [nef_noise.get(sp, noise) for sp in spectra]
+    if use_nef_noise and not nef_noise:
+        print("ℹ️ use_nef_noise=True, but no noise SD is stored in the NEF for these spectra.")
+    per_spec = [nef_noise.get(sp, g) for sp, g in zip(spectra, given)]
+    if any(v is not None for v in per_spec):
         missing = [sp for sp, v in zip(spectra, per_spec) if v is None]
         if missing:
             names = ", ".join(missing[:4]) + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
-            print(f"⚠️ No noise SD in the NEF for {names} and no noise= given – using "
+            print(f"⚠️ No noise SD for {names} (not in the NEF / not given) – using "
                   f"error_method='{error_method}' instead.")
         else:
             sigma_value = np.array(per_spec, dtype=float)  # one σ per spectrum
-            noise = sigma_value
             n_nef = sum(sp in nef_noise for sp in spectra)
-            print(f"📏 Noise SD: {np.min(sigma_value):.3g} – {np.max(sigma_value):.3g} "
-                  f"({n_nef} from the NEF, {len(spectra) - n_nef} given)")
-    elif use_nef_noise:
-        print("ℹ️ use_nef_noise=True, but no noise SD is stored in the NEF for these spectra.")
-    if noise is not None and sigma_value is None:
-        sigma_value = float(noise)
-        print(f"📏 Using the given noise SD σ = {sigma_value:.4g}")
-    if noise is not None:
+            if np.ptp(sigma_value) == 0:
+                print(f"📏 Using the noise SD σ = {sigma_value[0]:.4g} "
+                      f"({n_nef} from the NEF, {len(spectra) - n_nef} given)")
+            else:
+                print(f"📏 Noise SD: {np.min(sigma_value):.3g} – {np.max(sigma_value):.3g} "
+                      f"({n_nef} from the NEF, {len(spectra) - n_nef} given)")
+    if sigma_value is not None:
         method_used = "noise"
         dup_sigma, _ = _duplicate_noise(table, delays_s)
-        given = float(np.median(sigma_value))
-        if dup_sigma is not None and given < 0.75 * dup_sigma:
+        median_sigma = float(np.median(sigma_value))
+        if dup_sigma is not None and median_sigma < 0.75 * dup_sigma:
             print(
-                f"ℹ️ The given noise σ = {given:.3g} is smaller than the scatter of the "
+                f"ℹ️ The given noise σ = {median_sigma:.3g} is smaller than the scatter of the "
                 f"duplicate delays (σ = {dup_sigma:.3g}) – the errors may be too small. "
                 "Leave out noise= to use the duplicates."
             )
@@ -476,6 +479,30 @@ def fit_relaxation(
 # -----------------------------------------------------------------------------
 # Heteronuclear NOE
 # -----------------------------------------------------------------------------
+
+
+def _per_spectrum_noise(noise, spectra, peaks_dict):
+    """
+    Given noise SD per spectrum (None allowed): None, a number (all spectra), a list/tuple
+    (one value per spectrum, same order) or a dict {spectrum name or menu number: SD}.
+    """
+    if noise is None:
+        return [None] * len(spectra)
+    if isinstance(noise, dict):
+        names = SpectrumList(peaks_dict.keys())
+        resolved = {names[k] if isinstance(k, (int, np.integer)) else k: v for k, v in noise.items()}
+        unknown = [k for k in resolved if k not in spectra]
+        if unknown:
+            print(f"⚠️ noise: {', '.join(map(str, unknown))} not in this analysis – ignored.")
+        return [resolved.get(sp) for sp in spectra]
+    if isinstance(noise, (list, tuple, np.ndarray)):
+        if len(noise) != len(spectra):
+            raise ValueError(
+                f"noise has {len(noise)} values, but {len(spectra)} spectra are fitted. "
+                "Give one value per spectrum (same order as 'spectra'), a number or a dict."
+            )
+        return list(noise)
+    return [noise] * len(spectra)
 
 
 def _nef_noise(peaks_dict, spectra):

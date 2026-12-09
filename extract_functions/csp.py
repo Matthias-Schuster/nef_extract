@@ -4,7 +4,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .utils import get_one_letter, index_peaklist, is_unassigned, natural_sort_order
+from .utils import (
+    SpectrumList,
+    get_one_letter,
+    index_peaklist,
+    is_unassigned,
+    natural_sort_order,
+)
 
 # =============================================================================
 # Master pivot + CSP / intensity analysis
@@ -361,6 +367,21 @@ def align_to_full_sequence(pivot_df, sequence_df, match_residue_name=True):
     pivot_tmp = pivot_df.copy()
     pivot_tmp.index = pivot_key
 
+    # Peaks that are not in the sequence (unassigned or other numbering) are left out
+    outside = ~pivot_key.isin(skeleton_key)
+    if outside.any():
+        idx_out = pivot_index_df[outside]
+        n_unassigned = int(idx_out["residue_name"].apply(is_unassigned).sum())
+        other = idx_out[~idx_out["residue_name"].apply(is_unassigned)]
+        labels = [f"{get_one_letter(r)}{s}" for r, s in zip(other["residue_name"], other["sequence_code"])]
+        txt = f"{n_unassigned} unassigned" if n_unassigned else ""
+        if labels:
+            more = " ..." if len(labels) > 15 else ""
+            txt += (", " if txt else "") + f"{len(labels)} not matching the sequence: "
+            txt += ", ".join(labels[:15]) + more
+        print(f"ℹ️ Alignment leaves out {int(outside.sum())} peak(s) ({txt}). "
+              "Use align=False to keep them.")
+
     if pivot_tmp.index.duplicated().any():
         pivot_tmp = pivot_tmp.groupby(
             level=list(range(pivot_tmp.index.nlevels)),
@@ -437,7 +458,9 @@ def add_analysis_to_master(
             The reference spectrum for the analysis.
         spectra_to_analyze (int, str, or list):
             The spectra to analyze against the
-            reference. Can be a single name/index or a list of names/indices.
+            reference. Can be a single name/index or a list of names/indices, or ``s``
+            for all. The reference itself and spectra that are not in the master pivot
+            (not 2D or other dimensions) are left out automatically (with a message).
         align (bool, optional):
             Whether to align the NMR data against a full protein
             sequence skeleton from the NEF file. Defaults to False.
@@ -531,7 +554,7 @@ def add_analysis_to_master(
         if isinstance(spec, (int, np.integer)):
             if spectrum_list is None:
                 raise ValueError("To use integer indices, 'project_data' must contain 'spectra'.")
-            return spectrum_list[spec]
+            return SpectrumList(spectrum_list)[spec]
         return spec
 
     ref_spectra = resolve_spec(ref_spectra)
@@ -544,8 +567,43 @@ def add_analysis_to_master(
     lab_1, lab_2 = "position_1", "position_2"
     print("--- Analysis started ---")
 
-    # 1. Maintain Order & Subset DataFrame
+    # 1. Spectra: not the reference itself, only spectra in the pivot
     available = set(pivot_df.columns.get_level_values(0))
+    if ref_spectra not in available:
+        raise KeyError(
+            f"Reference spectrum '{ref_spectra}' is not in the master pivot (only 2D spectra "
+            f"with the dimensions of the pivot reference). In the pivot: "
+            f"{', '.join(map(str, sorted(available, key=str)))}"
+        )
+    requested = list(spectra_to_analyze)
+    keep = [sp != ref_spectra and sp in available for sp in requested]
+    not_in_pivot = [sp for sp in requested if sp not in available]
+    if not_in_pivot:
+        print(f"ℹ️ Not in the master pivot (not 2D or other dimensions than "
+              f"{list(pivot_df.attrs.get('dimensions', [])) or 'the reference'}), skipped: "
+              f"{', '.join(map(str, not_in_pivot))}")
+    if ref_spectra in requested:
+        print(f"ℹ️ The reference '{ref_spectra}' is not analysed against itself.")
+        # a noise list with one value per requested spectrum also holds the reference value
+        if isinstance(noise, (list, tuple)) and len(noise) == len(requested) and noise_ref is None:
+            noise_ref = noise[requested.index(ref_spectra)]
+
+    def subset(values):
+        """Removes the entries of skipped spectra from per-spectrum lists."""
+        if isinstance(values, (list, tuple)) and len(values) == len(requested):
+            return [v for v, k in zip(values, keep) if k]
+        return values
+
+    noise = subset(noise)
+    scaling_factors = subset(scaling_factors)
+    spectra_to_analyze = [sp for sp, k in zip(requested, keep) if k]
+    if not spectra_to_analyze:
+        raise ValueError(
+            "No spectra left to analyse: 'spectra_to_analyze' only contains the reference "
+            "and/or spectra that are not in the master pivot."
+        )
+
+    # Maintain Order & Subset DataFrame
     required_cols = [c for c in spectra_to_analyze if c in available]
     if ref_spectra not in required_cols and ref_spectra in available:
         required_cols.insert(0, ref_spectra)

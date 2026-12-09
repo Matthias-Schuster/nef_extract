@@ -14,6 +14,11 @@ import extract_functions as ef
 input_nef = paths["input_nef"]
 out_dir = paths["project_out"]
 
+# Plot style (PLOT_STYLES at the top of extract_functions/plotting.py): "default", "paper",
+# "presentation" or your own. Single changes, e.g. show=False (only save (about 15 CheSPI plots per shift list)),
+# formats=["png", "svg"] or color_csp="navy".
+ef.set_style("default")
+
 # %% =======================================
 # 3. DATA EXTRACTION
 # ==========================================

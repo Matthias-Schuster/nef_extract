@@ -1,9 +1,265 @@
+import difflib
+import functools
+import re
+
 import pandas as pd
 import numpy as np
 from pathlib import Path
 import matplotlib.pyplot as plt
 
 from .utils import get_one_letter, natural_sort_order
+
+# =============================================================================
+# PLOT STYLES
+# =============================================================================
+#
+# Every value that defines the look of the plots is collected here.
+#
+#   ef.set_style("paper")                   switch the style for all following plots
+#   ef.set_style("paper", tick_size=8)      the same with single changes
+#   ef.set_style("default")                 back to the standard look
+#
+# Add your own style: copy an entry, give it a new name and change the values.
+# A style only needs the values that differ from "default"; all others are taken
+# from "default". You can also add a style from your script:
+#   ef.PLOT_STYLES["poster"] = {"label_size": 20, "tick_size": 14}
+#
+# Arguments of the plot functions (e.g. color_csp="navy", show_plot=False,
+# formats=["svg"]) always win over the style.
+
+PLOT_STYLES = {
+    "default": {
+        # --- Figure size (inch) ---
+        "width_per_residue": 0.2,      # width of the bar plots per residue
+        "min_width": 6,                # minimum width (few residues)
+        "height": 5,                   # height of the single bar plots
+        "panel_height": 2.8,           # height per panel of the overviews (dynamics, CheSPI)
+        "curve_panel_size": (2.6, 2.2),  # (width, height) of one relaxation decay panel
+
+        # --- Fonts ---
+        "font": None,                  # None = matplotlib default, e.g. ["Arial", "DejaVu Sans"]
+        "mathtext": None,              # None = matplotlib default, e.g. "dejavusans" or "stix"
+        "titles": True,                # titles above the plots (False e.g. for papers)
+        "title_size": 15,              # plot titles
+        "label_size": 14,              # axis labels
+        "label_size_overview": 12,     # y-axis labels of the stacked overview panels
+        "tick_size": 9,                # residue labels on the x-axis
+        "residue_font": "monospace",   # font of the residue labels
+        "legend_size": 9,              # legend text
+        "legend_alpha": 0.9,           # legend background (0 = transparent, 1 = opaque)
+
+        # --- Bars ---
+        "bar_width": 0.8,              # bar width (1 = bars touch)
+        "bar_edge_color": "black",     # bar outline
+        "bar_edge_width": 0.35,        # bar outline width
+        "error_color": "black",        # error bars
+        "error_width": 0.6,            # error bar line width
+        "cap_size": 1.5,               # error bar caps
+        "combined_bar_width": 0.4,     # width of each of the two bars in plot_combined
+        "combined_error_width": 0.5,   # error bars in plot_combined
+        "combined_cap_size": 1,
+
+        # --- Lines ---
+        "zero_line_width": 0.6,        # line at y = 0
+        "cutoff_color": "red",         # CSP cutoff line (plot_nmr_metrics, cutoff=...)
+        "cutoff_style": ":",
+        "cutoff_width": 1,
+        "threshold_color": "0.4",      # CheZOD Z = 3 and 8 lines
+        "threshold_width": 0.9,
+
+        # --- Colours: CSP / intensity analyses ---
+        "color_csp": "tab:blue",
+        "color_int": "tab:orange",
+        "color_vol": "tab:red",
+        "color_below_lod": "0.7",      # grey bars: ratio below the detection limit (≈ 0)
+
+        # --- Colours: dynamics ---
+        "color_rate": "tab:blue",      # R1, R2 (s^-1)
+        "color_time": "tab:green",     # T1, T2 (ms)
+        "color_hetnoe": "tab:blue",
+        "overview_colors": ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"],
+        "curve_fit_color": "tab:blue",       # fitted decay
+        "curve_point_color": "black",        # measured points
+        "curve_uncertain_color": "tab:orange",  # fits with a large relative error
+        "curve_failed_color": "red",         # 'fit failed'
+        "curve_marker_size": 4,
+        "curve_title_size": 12,        # residue name above every decay
+        "curve_text_size": 10,         # 'R ± error' in the panel
+        "curve_tick_size": 8,
+        "curve_label_size": 9,         # 'Delay (ms)', 'I/I0'
+        "curve_suptitle_size": 12,     # page title
+
+        # --- Colours: CheSPI ---
+        "color_positive": "tab:red",   # secondary shifts / PC1 / PC2 > 0
+        "color_negative": "tab:blue",  # < 0
+        "color_helix": "tab:red",
+        "color_turn": "tab:green",
+        "color_extended": "tab:blue",
+        "color_coil": "0.88",
+        "color_ordered": "tab:red",    # CheZOD Z >= 8
+        "color_partial": "tab:orange",  # 3 <= Z < 8
+        "color_disordered": "tab:blue",  # Z < 3
+
+        # --- Further matplotlib settings (rcParams), e.g. {"axes.linewidth": 1,
+        #     "ytick.labelsize": 8} (numbers on the y-axis) ---
+        "rc": {},
+
+        # --- Show and save ---
+        "show": True,                  # show the figures (e.g. in the Spyder plot pane)
+        "formats": ["png"],            # e.g. ["png", "svg"]; SVG / PDF can be edited later
+        "dpi": 300,                    # resolution of PNG / JPG / TIF
+    },
+
+    # Figures for a paper: no titles, Arial, smaller fonts, also as SVG
+    "paper": {
+        "font": ["Arial", "DejaVu Sans"],
+        "mathtext": "dejavusans",
+        "titles": False,
+        "label_size": 10,
+        "label_size_overview": 9,
+        "tick_size": 7,
+        "legend_size": 7,
+        "formats": ["png", "svg"],
+        "rc": {
+            "ytick.labelsize": 7,         # numbers on the y-axis
+            "svg.fonttype": "none",       # text in the SVG stays editable
+        },
+    },
+
+    # Slides: larger fonts
+    "presentation": {
+        "title_size": 20,
+        "label_size": 18,
+        "label_size_overview": 15,
+        "tick_size": 12,
+        "legend_size": 12,
+        "rc": {"ytick.labelsize": 13},    # numbers on the y-axis
+    },
+}
+
+_FORMATS = ("png", "svg", "pdf", "jpg", "tif", "tiff", "eps")
+_ACTIVE = {"name": "default", "overrides": {}}
+
+
+def _check_keys(keys, where):
+    """Clear error for misspelled style settings (e.g. 'lable_size')."""
+    known = PLOT_STYLES["default"]
+    unknown = [k for k in keys if k not in known]
+    if unknown:
+        hints = []
+        for k in unknown:
+            close = difflib.get_close_matches(k, known, n=1)
+            hints.append(f"'{k}'" + (f" (did you mean '{close[0]}'?)" if close else ""))
+        raise KeyError(
+            f"Unknown style setting(s) in {where}: {', '.join(hints)}. "
+            "All settings: ef.PLOT_STYLES['default']"
+        )
+
+
+def get_style(name=None):
+    """
+    The complete settings of a style (default values + the style + changes from
+    ``set_style``) as a dict. Without a name: the active style.
+    """
+    if name is None:
+        name, overrides = _ACTIVE["name"], _ACTIVE["overrides"]
+    else:
+        overrides = {}
+    if name not in PLOT_STYLES:
+        raise KeyError(f"Plot style '{name}' not found. Available: {', '.join(PLOT_STYLES)}")
+    _check_keys(PLOT_STYLES[name], f"PLOT_STYLES['{name}']")
+    return {**PLOT_STYLES["default"], **PLOT_STYLES[name], **overrides}
+
+
+def set_style(name="default", **changes):
+    """
+    Selects the plot style for all following plots (see PLOT_STYLES at the top of
+    plotting.py), optionally with single changes.
+
+    Examples:
+        ef.set_style("paper")
+        ef.set_style("default", show=False, formats=["png", "svg"])
+        ef.set_style("presentation", color_csp="navy")
+    """
+    get_style(name)  # checks that the style exists and has no misspelled settings
+    _check_keys(changes, "set_style")
+    if "formats" in changes:
+        changes["formats"] = _check_formats(changes["formats"])
+    _ACTIVE["name"], _ACTIVE["overrides"] = name, dict(changes)
+    extra = ", ".join(f"{k}={v!r}" for k, v in changes.items())
+    print(f"🎨 Plot style: {name}" + (f" ({extra})" if extra else ""))
+
+
+def _style():
+    return get_style()
+
+
+def _check_formats(formats):
+    fmts = [formats] if isinstance(formats, str) else list(formats)
+    fmts = [str(f).lower().lstrip(".") for f in fmts]
+    unknown = [f for f in fmts if f not in _FORMATS]
+    if unknown or not fmts:
+        raise ValueError(f"Unknown plot format(s) {unknown}. Use {', '.join(_FORMATS)}.")
+    return fmts
+
+
+def _rc_params(st):
+    """matplotlib rcParams of a style (fonts and 'rc'); empty for the default style."""
+    rc = {}
+    if st["font"]:
+        fonts = [st["font"]] if isinstance(st["font"], str) else list(st["font"])
+        rc["font.family"] = "sans-serif"
+        rc["font.sans-serif"] = fonts
+    if st["mathtext"]:
+        rc["mathtext.fontset"] = st["mathtext"]
+    rc.update(st["rc"] or {})
+    return rc
+
+
+def _styled(func):
+    """Runs a plot function with the fonts / rcParams of the active style. They are only
+    used for these plots and do not change other plots of your Python session."""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with plt.rc_context(_rc_params(_style())):
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
+def _safe_filename(name):
+    """Removes characters that are not allowed in filenames or create sub-folders ('/')."""
+    return re.sub(r'[\\/:*?"<>|]+', "_", str(name)).strip() or "plot"
+
+
+def _savefig(fig, directory, name, formats=None):
+    """Saves a figure as <directory>/<name>.<format> for every format (style or argument).
+    ``name`` has no extension (spectrum names may contain dots, e.g. 'lower vs. upper')."""
+    st = _style()
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for fmt in _check_formats(formats if formats is not None else st["formats"]):
+        path = directory / f"{_safe_filename(name)}.{fmt}"
+        fig.savefig(path, bbox_inches="tight", dpi=st["dpi"])
+        paths.append(path)
+    return paths
+
+
+def _finish(fig, show_plot=None):
+    """Shows the figure (argument, else the style setting 'show') and closes it."""
+    if _style()["show"] if show_plot is None else show_plot:
+        plt.show()
+    plt.close(fig)
+
+
+def _bar_figsize(n, height=None):
+    """Figure size of a per-residue bar plot with n residues."""
+    st = _style()
+    width = max(n * st["width_per_residue"], st["min_width"])
+    return (width, st["height"] if height is None else height)
+
 
 # =============================================================================
 # HELPER Functions
@@ -27,35 +283,52 @@ def _get_x_axis_data(analysis_df):
     return plot_x, axis_name
 
 
-def _save_plot(fig_name, analysis_df, output_dir=None):
-    """Helper to handle directory routing, creation, and saving."""
+def _save_plot(fig, fig_name, analysis_df, output_dir=None, formats=None):
+    """Saves to <output_dir>/plots/<analysis_name>/<fig_name>.<format> (name without extension)."""
     if output_dir is not None:
         save_path = Path(output_dir) / "plots"
     else:
         # Output directory stored in df.attrs by the analysis
         save_path = Path(analysis_df.attrs.get("output_dir", "results")) / "plots"
 
-    save_path.mkdir(parents=True, exist_ok=True)
-
     analysis_name = analysis_df.attrs.get("analysis_name", "")
     if analysis_name:
-        save_path = save_path / analysis_name
-        save_path.mkdir(parents=True, exist_ok=True)
+        save_path = save_path / _safe_filename(analysis_name)
 
-    plt.savefig(save_path / fig_name, bbox_inches="tight", dpi=300)
+    return _savefig(fig, save_path, fig_name, formats)
 
 
-def _bar_axes(ax, plot_x, x_axis_name, ylabel, title, ylabel_size=14):
-    """Common look of all per-residue bar plots (CSP, intensities, R1/R2, hetNOE)."""
+def _bar_axes(ax, plot_x, x_axis_name, ylabel, title, overview=False):
+    """Common look of all per-residue bar plots (CSP, intensities, R1/R2, hetNOE, CheSPI).
+    overview=True: smaller y label for the stacked panels."""
+    st = _style()
     n = len(plot_x)
     ax.set_xlim(-0.65, n - 0.35)
     ax.set_xticks(np.arange(n))
-    ax.set_xticklabels(plot_x, rotation=90, fontfamily="monospace", fontsize=9)
+    ax.set_xticklabels(plot_x, rotation=90, fontfamily=st["residue_font"],
+                       fontsize=st["tick_size"])
     if x_axis_name:
-        ax.set_xlabel(x_axis_name, size=14)
-    ax.set_ylabel(ylabel, size=ylabel_size)
-    if title:
-        ax.set_title(title, size=15)
+        ax.set_xlabel(x_axis_name, size=st["label_size"])
+    ax.set_ylabel(ylabel, size=st["label_size_overview"] if overview else st["label_size"])
+    if title and st["titles"]:
+        ax.set_title(title, size=st["title_size"])
+
+
+def _bar_kw():
+    """Outline of all bars."""
+    st = _style()
+    return {"edgecolor": st["bar_edge_color"], "linewidth": st["bar_edge_width"]}
+
+
+def _patch(color, label):
+    """Legend entry that looks like a bar."""
+    from matplotlib.patches import Patch
+
+    return Patch(facecolor=color, label=label, **_bar_kw())
+
+
+def _zero_line(ax):
+    ax.axhline(0, color="black", linewidth=_style()["zero_line_width"])
 
 
 def _ratio_noise(analysis_df, category, spec_name):
@@ -65,9 +338,6 @@ def _ratio_noise(analysis_df, category, spec_name):
     err = None if err is None else err.to_numpy(dtype=float)
     lod = None if lod is None else lod.to_numpy(dtype=float)
     return err, lod
-
-
-BELOW_LOD_COLOR = "0.7"  # grey bars: ratio not distinguishable from 0
 
 
 def _below_lod(values, lod):
@@ -85,7 +355,6 @@ def _info_entries(analysis_df, spec_name, below, has_err, raw=False):
     error bars and the grey 'below detection limit' bars.
     """
     from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
 
     settings = analysis_df.attrs.get("analysis_settings", {})
 
@@ -106,16 +375,21 @@ def _info_entries(analysis_df, spec_name, below, has_err, raw=False):
             entries.append(text(f"error bars: noise SD ({' + '.join(sources) or 'given'})"))
     if below.any():
         k = settings.get("lod_sigma", 3)
-        entries.append(Patch(facecolor=BELOW_LOD_COLOR, edgecolor="black", linewidth=0.35,
-                             label=f"below detection limit ({k:g}σ) ≈ 0"))
+        entries.append(_patch(_style()["color_below_lod"],
+                              f"below detection limit ({k:g}σ) ≈ 0"))
     return entries
+
+
+def _legend_kw():
+    st = _style()
+    return {"fontsize": st["legend_size"], "framealpha": st["legend_alpha"], "handlelength": 1.5}
 
 
 def _show_legend(ax, handles, loc="best"):
     """Legend inside the plot; 'best' picks the position that covers the fewest bars."""
     if not handles:
         return
-    ax.legend(handles=handles, loc=loc, fontsize=9, framealpha=0.9, handlelength=1.5)
+    ax.legend(handles=handles, loc=loc, **_legend_kw())
 
 
 def _free_corner(tops, n_entries, fig, ax):
@@ -156,21 +430,23 @@ def get_nmr_plot_config(
     CSP=True,
     Int=True,
     Vol=True,
-    color_csp="tab:blue",
-    color_int="tab:orange",
-    color_vol="tab:red",
+    color_csp=None,
+    color_int=None,
+    color_vol=None,
     int_prefix="Norm_",
 ):
     """
-    Centralized configuration for NMR plot styling, labels, and toggles.
-    Dynamically adapts to 'Norm_' or 'Ratio_' prefixes.
+    Centralized configuration for NMR plot labels and toggles.
+    Dynamically adapts to 'Norm_' or 'Ratio_' prefixes. Colours that are None are
+    taken from the plot style (color_csp / color_int / color_vol).
     """
+    st = _style()
     title_word = "Normalized" if int_prefix == "Norm_" else "Raw Ratio"
 
     return {
         "CSPs": {
             "active": CSP,
-            "color": color_csp,
+            "color": color_csp or st["color_csp"],
             "ylabel": r"Weighted $\Delta\delta$ (ppm)",
             "title": "CSPs",
             "prefix": "CSP",
@@ -179,7 +455,7 @@ def get_nmr_plot_config(
         },
         f"{int_prefix}Height": {
             "active": Int,
-            "color": color_int,
+            "color": color_int or st["color_int"],
             "ylabel": "Intensity Ratio ($I/I_0$)",
             "ylabel_attenuation": r"Attenuation ($1 - I/I_0$)",
             "title": f"{title_word} Intensities",
@@ -189,7 +465,7 @@ def get_nmr_plot_config(
         },
         f"{int_prefix}Volume": {
             "active": Vol,
-            "color": color_vol,
+            "color": color_vol or st["color_vol"],
             "ylabel": "Volume Ratio ($V/V_0$)",
             "ylabel_attenuation": r"Attenuation ($1 - V/V_0$)",
             "title": f"{title_word} Volumes",
@@ -200,6 +476,7 @@ def get_nmr_plot_config(
     }
 
 
+@_styled
 def plot_nmr_metrics(
     analysis_df,
     cutoff=0.01,
@@ -209,11 +486,13 @@ def plot_nmr_metrics(
     CSP=True,
     Int=True,
     Vol=True,
-    color_csp="tab:blue",
-    color_int="tab:orange",
-    color_vol="tab:red",
+    color_csp=None,
+    color_int=None,
+    color_vol=None,
     show_original=False,
     show_info=True,
+    show_plot=None,
+    formats=None,
 ):
     """
     Generates and saves individual bar plots for selected NMR metrics.
@@ -235,7 +514,7 @@ def plot_nmr_metrics(
         CSP, Int, Vol (bool, optional):
             Toggles for which plots to generate. Default to True.
         color_csp, color_int, color_vol (str, optional):
-            Matplotlib colors for the respective plots.
+            Matplotlib colors for the respective plots. Default: from the plot style.
         show_original (bool, optional):
             If True, bypasses the normalized/ratio values and plots the absolute, raw
             heights or volumes. The y-axis will auto-scale. Defaults to False.
@@ -243,11 +522,15 @@ def plot_nmr_metrics(
             Legend (inside the plot) with the analysis settings: normalization quantile,
             smoothing window, source of the error bars and the grey bars below the
             detection limit. Defaults to True.
+        show_plot (bool, optional):
+            Show the figures (e.g. in the Spyder plot pane). Default: plot style ('show').
+        formats (str or list, optional):
+            File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
 
     If the analysis was run with ``noise=...``, the intensity plots show error bars and
     bars below the detection limit (or negative) are grey: 0 within the noise.
     """
-
+    st = _style()
     levels = analysis_df.columns.levels[0]
     int_prefix = "Norm_" if "Norm_Height" in levels or "Norm_Volume" in levels else "Ratio_"
 
@@ -296,18 +579,18 @@ def plot_nmr_metrics(
             below = np.zeros(len(y_arr), dtype=bool)
             if category != "CSPs" and not save_prefix.startswith("Orig_"):
                 below = _below_lod(y_arr, lod)
-                colors[below] = BELOW_LOD_COLOR
+                colors[below] = st["color_below_lod"]
 
-            fig, ax = plt.subplots(figsize=(len(y_vals) * 0.2, 5))
+            fig, ax = plt.subplots(figsize=_bar_figsize(len(y_vals)))
             ax.bar(
                 np.arange(len(y_vals)),
                 y_arr,
-                width=0.8,
-                edgecolor="black",
-                linewidth=0.35,
+                width=st["bar_width"],
                 color=list(colors),
                 yerr=err,
-                error_kw={"elinewidth": 0.6, "capsize": 1.5, "capthick": 0.6, "ecolor": "black"},
+                error_kw={"elinewidth": st["error_width"], "capsize": st["cap_size"],
+                          "capthick": st["error_width"], "ecolor": st["error_color"]},
+                **_bar_kw(),
             )
             if show_info and category != "CSPs":
                 _show_legend(ax, _info_entries(analysis_df, spec_name, below, err is not None,
@@ -321,16 +604,17 @@ def plot_nmr_metrics(
                     bottom = np.nanmin(y_arr - (err if err is not None else 0)) * 1.1
                 ax.set_ylim(bottom, current_ylim)
                 if bottom < 0:
-                    ax.axhline(0, color="black", linewidth=0.6)
+                    _zero_line(ax)
 
             if category == "CSPs":
-                ax.axhline(y=cutoff, color="red", linestyle=":", linewidth=1)
+                ax.axhline(y=cutoff, color=st["cutoff_color"], linestyle=st["cutoff_style"],
+                           linewidth=st["cutoff_width"])
 
-            _save_plot(f"{save_prefix}_{spec_name}.png", analysis_df, output_dir)
-            plt.show()
-            plt.close(fig)
+            _save_plot(fig, f"{save_prefix}_{spec_name}", analysis_df, output_dir, formats)
+            _finish(fig, show_plot)
 
 
+@_styled
 def plot_combined(
     analysis_df,
     ylim_csp=None,
@@ -338,10 +622,12 @@ def plot_combined(
     output_dir=None,
     Int=True,
     Vol=False,
-    color_csp="tab:blue",
-    color_int="tab:orange",
-    color_vol="tab:red",
+    color_csp=None,
+    color_int=None,
+    color_vol=None,
     show_info=True,
+    show_plot=None,
+    formats=None,
 ):
     """
     Creates a dual-axis bar plot visualizing CSPs alongside signal attenuation.
@@ -361,11 +647,16 @@ def plot_combined(
         Int, Vol (bool, optional):
             Toggles for plotting Intensity or Volume attenuation alongside CSPs.
         color_csp, color_int, color_vol (str, optional):
-            Matplotlib colors for the respective bars.
+            Matplotlib colors for the respective bars. Default: from the plot style.
         show_info (bool, optional):
             Adds the analysis settings (normalization, smoothing, error bars, below
             detection limit) to the legend. Defaults to True.
+        show_plot (bool, optional):
+            Show the figures. Default: plot style ('show').
+        formats (str or list, optional):
+            File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
     """
+    st = _style()
     levels = analysis_df.columns.levels[0]
     if "CSPs" not in levels:
         print("Required data (CSPs) missing for combined plot.")
@@ -399,6 +690,8 @@ def plot_combined(
 
     for metric_col, metric_settings in secondary_metrics.items():
         for spec_name in spec_list:
+            if (metric_col, spec_name) not in analysis_df.columns:
+                continue
             df_plot = pd.DataFrame(
                 {
                     "shifts": analysis_df[("CSPs", spec_name)],
@@ -408,21 +701,20 @@ def plot_combined(
             )
 
             ind = np.arange(len(df_plot))
-            width = 0.4
+            width = st["combined_bar_width"]
             r1 = ind - width / 2
             r2 = ind + width / 2
 
-            fig, ax1 = plt.subplots(figsize=(len(df_plot) * 0.2, 5))
+            fig, ax1 = plt.subplots(figsize=_bar_figsize(len(df_plot)))
 
-            ax1.set_ylabel(csp_config["ylabel"], color="black", size=14)
+            ax1.set_ylabel(csp_config["ylabel"], color="black", size=st["label_size"])
             ax1.bar(
                 r2,
                 df_plot["shifts"],
                 width,
                 color=csp_config["color"],
-                edgecolor="black",
-                linewidth=0.35,
                 label=csp_config["label"],
+                **_bar_kw(),
             )
             ax1.tick_params(axis="y", labelcolor="black")
             if csp_config["ylim"]:
@@ -430,39 +722,42 @@ def plot_combined(
 
             err, lod = _ratio_noise(analysis_df, metric_col, spec_name)
             below = _below_lod(analysis_df[(metric_col, spec_name)].to_numpy(dtype=float), lod)
-            int_colors = np.where(below, BELOW_LOD_COLOR, metric_settings["color"]).tolist()
+            int_colors = np.where(below, st["color_below_lod"], metric_settings["color"]).tolist()
             ax2 = ax1.twinx()
-            ax2.set_ylabel(metric_settings["ylabel_attenuation"], color="black", size=14)
+            ax2.set_ylabel(metric_settings["ylabel_attenuation"], color="black",
+                           size=st["label_size"])
             ax2.bar(
                 r1,
                 df_plot["normalized"],
                 width,
                 color=int_colors,
-                edgecolor="black",
-                linewidth=0.35,
                 label=metric_settings["label"],
                 yerr=err,
-                error_kw={"elinewidth": 0.5, "capsize": 1, "capthick": 0.5, "ecolor": "black"},
+                error_kw={"elinewidth": st["combined_error_width"],
+                          "capsize": st["combined_cap_size"],
+                          "capthick": st["combined_error_width"], "ecolor": st["error_color"]},
+                **_bar_kw(),
             )
             ax2.tick_params(axis="y", labelcolor="black")
             ax2.set_ylim(0, metric_settings["ylim"])
 
-            ax1.set_xlabel(x_axis_name, size=14)
-            ax1.set_title(
-                f"NMR Perturbation Analysis ({metric_settings['label']}): {spec_name}", size=15
-            )
+            ax1.set_xlabel(x_axis_name, size=st["label_size"])
+            if st["titles"]:
+                ax1.set_title(
+                    f"NMR Perturbation Analysis ({metric_settings['label']}): {spec_name}",
+                    size=st["title_size"],
+                )
 
             ax1.set_xticks(ind)
             ax1.set_xticklabels(
-                df_plot["Plot_X"], rotation=90, ha="center", fontfamily="monospace", fontsize=9
+                df_plot["Plot_X"], rotation=90, ha="center", fontfamily=st["residue_font"],
+                fontsize=st["tick_size"],
             )
             ax1.set_xlim(r1[0] - width / 2, r2[-1] + width / 2)
 
             # explicit handles: the first intensity bar may be grey (below detection limit)
-            from matplotlib.patches import Patch
-
             handles = [
-                Patch(facecolor=c, edgecolor="black", linewidth=0.35, label=lab)
+                _patch(c, lab)
                 for c, lab in [
                     (csp_config["color"], csp_config["label"]),
                     (metric_settings["color"], metric_settings["label"]),
@@ -479,10 +774,10 @@ def plot_combined(
             _show_legend(ax2, handles, loc=corner)
 
             _save_plot(
-                f"Combined_{metric_settings['prefix']}_{spec_name}.png", analysis_df, output_dir
+                fig, f"Combined_{metric_settings['prefix']}_{spec_name}", analysis_df,
+                output_dir, formats,
             )
-            plt.show()
-            plt.close()
+            _finish(fig, show_plot)
 
 
 # =============================================================================
@@ -524,23 +819,30 @@ def _dynamics_values(result_df, category, only_ok=True):
 
 
 def _dynamics_bars(ax, values, errors, color):
+    st = _style()
     ind = np.arange(len(values))
     ax.bar(
         ind,
         values,
-        width=0.8,
+        width=st["bar_width"],
         yerr=errors,
         color=color,
-        edgecolor="black",
-        linewidth=0.35,
-        error_kw={"elinewidth": 0.6, "capsize": 1.5, "ecolor": "black"},
+        error_kw={"elinewidth": st["error_width"], "capsize": st["cap_size"],
+                  "ecolor": st["error_color"]},
+        **_bar_kw(),
     )
     return ind
 
 
-DYNAMICS_COLORS = {"R": "tab:blue", "T": "tab:green", "hetNOE": "tab:blue"}
+def _dynamics_color(category):
+    """Default bar colour of a dynamics category from the style."""
+    st = _style()
+    if category == "hetNOE":
+        return st["color_hetnoe"]
+    return st["color_time"] if category.startswith("T") else st["color_rate"]
 
 
+@_styled
 def plot_relaxation_rates(
     result_df,
     show="both",
@@ -548,6 +850,8 @@ def plot_relaxation_rates(
     color=None,
     output_dir=None,
     only_ok=True,
+    show_plot=None,
+    formats=None,
 ):
     """
     Bar plots of R1/R2 and/or T1/T2 (or hetNOE) per residue with error bars.
@@ -563,14 +867,18 @@ def plot_relaxation_rates(
             e.g. ``{"R2": 12, "T2": (0, 400)}``.
         color (str or dict, optional):
             Bar color, or a dict per value, e.g. ``{"R2": "navy", "T2": "olive"}``.
-            Defaults to tab:blue for R1/R2 (and hetNOE) and tab:green for T1/T2.
+            Default: from the plot style (color_rate, color_time, color_hetnoe).
         output_dir (str or Path, optional):
             Base directory for the plots. Defaults to the analysis folder.
         only_ok (bool, optional):
             Hide peaks whose fit failed. Defaults to True.
+        show_plot (bool, optional):
+            Show the figures. Default: plot style ('show').
+        formats (str or list, optional):
+            File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
     """
     if show not in ("rate", "time", "both"):
-        raise ValueError("show must be 'rate', 'time' or 'both'.")
+        raise ValueError("show must be 'rate', 'time' or 'both' (show_plot=False hides the figures).")
 
     rate = _dynamics_category(result_df, "rate")
     if rate == "hetNOE":
@@ -590,34 +898,36 @@ def plot_relaxation_rates(
     analysis_name = result_df.attrs.get("analysis_name", "")
 
     for category in categories:
-        default = DYNAMICS_COLORS.get(category, DYNAMICS_COLORS.get(category[0], "tab:blue"))
+        default = _dynamics_color(category)
         bar_color = color.get(category, default) if isinstance(color, dict) else color or default
         lim = ylim.get(category) if isinstance(ylim, dict) else ylim
 
         values, errors = _dynamics_values(result_df, category, only_ok)
-        fig, ax = plt.subplots(figsize=(max(len(values) * 0.2, 6), 5))
+        fig, ax = plt.subplots(figsize=_bar_figsize(len(values)))
         _dynamics_bars(ax, values, errors, bar_color)
         _bar_axes(ax, plot_x, x_axis_name, _dynamics_label(category),
                   f"{category}: {analysis_name}".rstrip(": "))
         if category == "hetNOE":
-            ax.axhline(0, color="black", linewidth=0.6)
+            _zero_line(ax)
         if lim is not None:
             ax.set_ylim(lim if isinstance(lim, (tuple, list)) else (0, lim))
 
-        _save_plot(f"{category}.png", result_df, output_dir)
-        plt.show()
-        plt.close(fig)
+        _save_plot(fig, category, result_df, output_dir, formats)
+        _finish(fig, show_plot)
 
 
+@_styled
 def plot_relaxation_curves(
     result_df,
     per_page=16,
     ncols=4,
-    color="tab:blue",
-    point_color="black",
+    color=None,
+    point_color=None,
     marker="o",
     output_dir=None,
     max_rel_error=0.2,
+    show_plot=None,
+    formats=None,
 ):
     """
     Plots the measured decay of every peak together with its fitted curve.
@@ -632,16 +942,25 @@ def plot_relaxation_curves(
         ncols (int, optional):
             Number of subplot columns. Defaults to 4.
         color (str, optional):
-            Color of the fitted curve. Defaults to tab:blue.
+            Color of the fitted curve. Default: plot style (curve_fit_color).
         point_color (str, optional):
-            Color of the measured points. Defaults to black.
+            Color of the measured points. Default: plot style (curve_point_color).
         marker (str, optional):
             Marker of the measured points: 'o' (dots, default) or 'x' (crosses).
         output_dir (str or Path, optional):
             Base directory for the plots. Defaults to the analysis folder.
         max_rel_error (float, optional):
             Threshold for marking uncertain fits. Defaults to 0.2 (20 %).
+        show_plot (bool, optional):
+            Show the figures. Default: plot style ('show').
+        formats (str or list, optional):
+            File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
     """
+    st = _style()
+    color = color or st["curve_fit_color"]
+    point_color = point_color or st["curve_point_color"]
+    warn_color = st["curve_uncertain_color"]
+
     delays = result_df.attrs.get("delays_s")
     if not delays:
         print("❌ No delay information found – use the DataFrame returned by fit_relaxation.")
@@ -659,11 +978,12 @@ def plot_relaxation_curves(
         print("❌ No intensities to plot.")
         return
 
+    panel_w, panel_h = st["curve_panel_size"]
     pages = [rows[i : i + per_page] for i in range(0, len(rows), per_page)]
     for page_no, page in enumerate(pages, start=1):
         nrows = int(np.ceil(len(page) / ncols))
         fig, axes = plt.subplots(
-            nrows, ncols, figsize=(ncols * 2.6, nrows * 2.2), sharex=True, sharey=True,
+            nrows, ncols, figsize=(ncols * panel_w, nrows * panel_h), sharex=True, sharey=True,
             squeeze=False,
         )
         for ax in axes.flat[len(page):]:
@@ -679,29 +999,32 @@ def plot_relaxation_curves(
 
             norm = i0 if ok and np.isfinite(i0) and i0 > 0 else np.nanmax(np.abs(y))
             ax.plot(t_ms, y / norm, linestyle="none", marker=marker, color=point_color,
-                    markersize=4, markeredgewidth=1.2 if marker == "x" else 0.5, zorder=3)
+                    markersize=st["curve_marker_size"],
+                    markeredgewidth=1.2 if marker == "x" else 0.5, zorder=3)
 
             if ok:
                 off = offset if model == "exp3" and np.isfinite(offset) else 0.0
                 fit = (i0 * np.exp(-r * t_fine / 1000) + off) / norm
                 uncertain = np.isfinite(r_err / r) and r_err / r > max_rel_error
-                fit_color = "tab:orange" if uncertain else color
+                fit_color = warn_color if uncertain else color
                 ax.plot(t_fine, fit, "-", color=fit_color, linewidth=1)
                 ax.text(
                     0.95, 0.9, f"{r:.2f} ± {r_err:.2f}", transform=ax.transAxes,
-                    ha="right", va="top", fontsize=10,
-                    color="tab:orange" if uncertain else "black",
+                    ha="right", va="top", fontsize=st["curve_text_size"],
+                    color=warn_color if uncertain else "black",
                 )
                 if uncertain:
                     for spine in ax.spines.values():
-                        spine.set_edgecolor("tab:orange")
+                        spine.set_edgecolor(warn_color)
                         spine.set_linewidth(1.5)
             else:
                 ax.text(0.95, 0.9, "fit failed", transform=ax.transAxes,
-                        ha="right", va="top", fontsize=10, color="red")
+                        ha="right", va="top", fontsize=st["curve_text_size"],
+                        color=st["curve_failed_color"])
 
-            ax.set_title(plot_x[row], fontsize=12, fontfamily="monospace")
-            ax.tick_params(labelsize=8)
+            ax.set_title(plot_x[row], fontsize=st["curve_title_size"],
+                         fontfamily=st["residue_font"])
+            ax.tick_params(labelsize=st["curve_tick_size"])
             ax.set_ylim(-0.05, 1.15)
 
         # x labels on the lowest used panel of each column (last page may be incomplete)
@@ -710,19 +1033,21 @@ def plot_relaxation_curves(
             if used:
                 ax = axes[used[-1], col]
                 ax.xaxis.set_tick_params(labelbottom=True)
-                ax.set_xlabel("Delay (ms)", fontsize=9)
+                ax.set_xlabel("Delay (ms)", fontsize=st["curve_label_size"])
         for ax in axes[:, 0]:
-            ax.set_ylabel(r"$I/I_0$", fontsize=9)
+            ax.set_ylabel(r"$I/I_0$", fontsize=st["curve_label_size"])
 
-        fig.suptitle(
-            f"{rate} decays (s$^{{-1}}$) – page {page_no}/{len(pages)}", size=12
-        )
+        if st["titles"]:
+            fig.suptitle(
+                f"{rate} decays (s$^{{-1}}$) – page {page_no}/{len(pages)}",
+                size=st["curve_suptitle_size"],
+            )
         fig.tight_layout()
-        _save_plot(f"{rate}_curves_{page_no}.png", result_df, output_dir)
-        plt.show()
-        plt.close(fig)
+        _save_plot(fig, f"{rate}_curves_{page_no}", result_df, output_dir, formats)
+        _finish(fig, show_plot)
 
 
+@_styled
 def plot_dynamics_overview(
     results,
     show="rate",
@@ -730,10 +1055,13 @@ def plot_dynamics_overview(
     output_dir=None,
     filename="dynamics_overview",
     only_ok=True,
+    show_plot=None,
+    formats=None,
 ):
     """
     Stacks several dynamics results (e.g. R1, R2 and hetNOE) in one figure with a
-    common residue axis.
+    common residue axis. Several results of the same kind (e.g. R2 at 600 and 800 MHz)
+    get their own panel, labelled with their analysis name (the ``filename`` of the fit).
 
     Args:
         results (list):
@@ -741,24 +1069,36 @@ def plot_dynamics_overview(
         show (str, optional):
             'rate' (default) or 'time' for the relaxation results.
         colors (list, optional):
-            One color per result.
+            One color per result. Default: plot style (overview_colors).
         output_dir (str or Path, optional):
             Base directory. Defaults to the folder of the first result.
         filename (str, optional):
-            Name of the PNG file (saved in <output_dir>/plots/).
+            Name of the file (saved in <output_dir>/plots/).
         only_ok (bool, optional):
             Hide peaks whose fit failed. Defaults to True.
+        show_plot (bool, optional):
+            Show the figure. Default: plot style ('show').
+        formats (str or list, optional):
+            File formats, e.g. ["png", "svg"]. Default: plot style ('formats').
     """
+    st = _style()
     if colors is None:
-        colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
+        colors = st["overview_colors"]
 
-    panels = {}
-    for res in results:
-        category = _dynamics_category(res, show)
+    categories = [_dynamics_category(res, show) for res in results]
+    panels = {}  # unique key -> (category, values/errors, y label)
+    for i, (res, category) in enumerate(zip(results, categories)):
         values, errors = _dynamics_values(res, category, only_ok)
-        panels[category] = pd.DataFrame({"value": values, "error": errors})
+        key, ylabel = category, _dynamics_label(category)
+        if categories.count(category) > 1:
+            name = res.attrs.get("analysis_name") or f"#{i + 1}"
+            key = f"{category} {name}"
+            ylabel = f"{ylabel}\n{name}"
+        while key in panels:  # same analysis name twice
+            key += "'"
+        panels[key] = (category, pd.DataFrame({"value": values, "error": errors}), ylabel)
 
-    combined = pd.concat(panels, axis=1)
+    combined = pd.concat({key: p[1] for key, p in panels.items()}, axis=1)
     order = natural_sort_order(combined.index.to_frame(index=False))
     combined = combined.iloc[order]
 
@@ -771,86 +1111,76 @@ def plot_dynamics_overview(
 
     n = len(panels)
     fig, axes = plt.subplots(
-        n, 1, figsize=(max(len(combined) * 0.2, 6), 2.8 * n), sharex=True, squeeze=False
+        n, 1, figsize=_bar_figsize(len(combined), st["panel_height"] * n), sharex=True,
+        squeeze=False,
     )
-    for i, (category, ax) in enumerate(zip(panels, axes[:, 0])):
+    for i, ((key, (category, _, ylabel)), ax) in enumerate(zip(panels.items(), axes[:, 0])):
         _dynamics_bars(
-            ax, combined[(category, "value")], combined[(category, "error")],
-            colors[i % len(colors)],
+            ax, combined[(key, "value")], combined[(key, "error")], colors[i % len(colors)],
         )
         is_last = i == n - 1
-        _bar_axes(ax, plot_x, x_axis_name if is_last else None,
-                  _dynamics_label(category), None, ylabel_size=12)
+        _bar_axes(ax, plot_x, x_axis_name if is_last else None, ylabel, None, overview=True)
         if category == "hetNOE":
-            ax.axhline(0, color="black", linewidth=0.6)
+            _zero_line(ax)
     fig.tight_layout()
 
     base = Path(output_dir) if output_dir else Path(results[0].attrs.get("output_dir", "results"))
-    save_dir = base / "plots"
-    save_dir.mkdir(parents=True, exist_ok=True)
-    plt.savefig(save_dir / f"{filename}.png", bbox_inches="tight", dpi=300)
-    print(f"✅ Saved overview to {save_dir / f'{filename}.png'}")
-    plt.show()
-    plt.close(fig)
+    paths = _savefig(fig, base / "plots", filename, formats)
+    print(f"✅ Saved overview to {paths[0]}")
+    _finish(fig, show_plot)
 
 
 # =============================================================================
 # CheSPI (run_chespi)
 # =============================================================================
 
-CHESPI_BAR = dict(width=0.8, edgecolor="black", linewidth=0.35)
-CHESPI_LEGEND = dict(fontsize=9, framealpha=0.9, handlelength=1.5)
-C_POS, C_NEG = "tab:red", "tab:blue"                                   # > 0 red, < 0 blue
-C_HELIX, C_TURN, C_EXT, C_COIL = "tab:red", "tab:green", "tab:blue", "0.88"
-Z_ORDERED, Z_PARTIAL, Z_DISORDERED = "tab:red", "tab:orange", "tab:blue"
-
-
-def _patch(color, label):
-    from matplotlib.patches import Patch
-
-    return Patch(facecolor=color, edgecolor="black", linewidth=0.35, label=label)
-
 
 def _draw_signed(ax, values):
     """Bars red (> 0) / blue (< 0); missing residues stay empty."""
+    st = _style()
     v = np.nan_to_num(np.asarray(values, dtype=float), nan=0.0)
-    ax.bar(np.arange(len(v)), v, color=[C_POS if x >= 0 else C_NEG for x in v], **CHESPI_BAR)
-    ax.axhline(0, color="black", linewidth=0.6)
+    colors = [st["color_positive"] if x >= 0 else st["color_negative"] for x in v]
+    ax.bar(np.arange(len(v)), v, color=colors, width=st["bar_width"], **_bar_kw())
+    _zero_line(ax)
 
 
 def _draw_stacked(ax, layers, ymax=1.18):
     """Populations stacked from 0 to 1; layers = [(values, color, label), ...]."""
+    st = _style()
     n = len(layers[0][0])
     bottom = np.zeros(n)
     for vals, color, _ in layers:
         v = np.nan_to_num(np.asarray(vals, dtype=float), nan=0.0)
-        ax.bar(np.arange(n), v, bottom=bottom, color=color, **CHESPI_BAR)
+        ax.bar(np.arange(n), v, bottom=bottom, color=color, width=st["bar_width"], **_bar_kw())
         bottom += v
     ax.set_ylim(0, ymax)
     ax.set_yticks(np.arange(0, 1.01, 0.2))
     ax.legend(handles=[_patch(c, lab) for _, c, lab in layers], loc="upper center",
-              ncol=len(layers), **CHESPI_LEGEND)
+              ncol=len(layers), **_legend_kw())
 
 
 def _draw_zscore(ax, z):
     """CheZOD Z-scores coloured by order (thresholds 3 and 8)."""
+    st = _style()
+    c_ord, c_part, c_dis = st["color_ordered"], st["color_partial"], st["color_disordered"]
     zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
-    colors = [Z_ORDERED if v >= 8 else Z_PARTIAL if v >= 3 else Z_DISORDERED for v in zz]
-    ax.bar(np.arange(len(zz)), zz, color=colors, **CHESPI_BAR)
-    ax.axhline(0, color="black", linewidth=0.6)
-    ax.axhline(3.0, color="0.4", linestyle="--", linewidth=0.9)
-    ax.axhline(8.0, color="0.4", linestyle=":", linewidth=0.9)
+    colors = [c_ord if v >= 8 else c_part if v >= 3 else c_dis for v in zz]
+    ax.bar(np.arange(len(zz)), zz, color=colors, width=st["bar_width"], **_bar_kw())
+    _zero_line(ax)
+    ax.axhline(3.0, color=st["threshold_color"], linestyle="--", linewidth=st["threshold_width"])
+    ax.axhline(8.0, color=st["threshold_color"], linestyle=":", linewidth=st["threshold_width"])
     # Free space above the bars for a one-line legend (as for the populations)
     zmax = max(float(np.max(zz)) if len(zz) else 0.0, 8.0)
     zmin = min(float(np.min(zz)) if len(zz) else 0.0, 0.0)
     ax.set_ylim(zmin - 0.05 * (zmax - zmin), zmax + 0.35 * (zmax - zmin))
-    ax.legend(handles=[_patch(Z_ORDERED, "ordered (Z ≥ 8)"),
-                       _patch(Z_PARTIAL, "partially ordered (3 ≤ Z < 8)"),
-                       _patch(Z_DISORDERED, "disordered (Z < 3)")],
-              loc="upper center", ncol=3, **CHESPI_LEGEND)
+    ax.legend(handles=[_patch(c_ord, "ordered (Z ≥ 8)"),
+                       _patch(c_part, "partially ordered (3 ≤ Z < 8)"),
+                       _patch(c_dis, "disordered (Z < 3)")],
+              loc="upper center", ncol=3, **_legend_kw())
 
 
-def plot_chespi(chespi_df, output_dir=None, show=False):
+@_styled
+def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
     """
     Plots of a run_chespi result (same style as the CSP plots), saved in
     ``output_dir`` (default: the shift list folder of the result):
@@ -860,8 +1190,10 @@ def plot_chespi(chespi_df, output_dir=None, show=False):
         (only nuclei with data) and an overview
       * ``02_CheSPI/``: populations, CheZOD Z-score, PC1, PC2 and an overview
 
-    ``show=True`` also shows every figure (e.g. in the Spyder plot pane).
+    ``show_plot``: show every figure (e.g. in the Spyder plot pane). Default: plot style
+    ('show'). ``formats``: e.g. ["png", "svg"], default: plot style.
     """
+    st = _style()
     df = chespi_df
     name = df.attrs.get("name", "CheSPI")
     out = Path(output_dir) if output_dir else Path(df.attrs.get("output_dir", "results"))
@@ -872,19 +1204,17 @@ def plot_chespi(chespi_df, output_dir=None, show=False):
     X = "Residue"
 
     def single():
-        return plt.subplots(figsize=(max(n * 0.2, 6), 5))
+        return plt.subplots(figsize=_bar_figsize(n))
 
     def overview(panels):
-        fig, axes = plt.subplots(panels, 1, figsize=(max(n * 0.2, 6), 2.8 * panels),
+        fig, axes = plt.subplots(panels, 1, figsize=_bar_figsize(n, st["panel_height"] * panels),
                                  sharex=True, squeeze=False)
         return fig, axes[:, 0]
 
     def save(fig, path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(path, bbox_inches="tight", dpi=300)
-        if show:
-            plt.show()
-        plt.close(fig)
+        # the names below have no dots, so path.stem is the full name
+        _savefig(fig, path.parent, path.stem, formats)
+        _finish(fig, show_plot)
 
     def col(key):
         return df[key].to_numpy(dtype=float) if key in df.columns else np.full(n, np.nan)
@@ -919,14 +1249,14 @@ def plot_chespi(chespi_df, output_dir=None, show=False):
         fig, axes = overview(len(scs))
         for i, (ax, (vals, ylabel, _)) in enumerate(zip(axes, scs.values())):
             _draw_signed(ax, vals)
-            _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, None, ylabel_size=12)
+            _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, None, overview=True)
         save(fig, d / "SCS_overview.png")
 
     # ---------------------------------------------------------------- CheSPI
-    layers = [(col("P_helix"), C_HELIX, "Helix ($P_H$)"),
-              (col("P_turn"), C_TURN, "Turn ($P_T$)"),
-              (col("P_extended"), C_EXT, "Extended ($P_E$)"),
-              (col("P_coil"), C_COIL, "Coil ($P_N$)")]
+    layers = [(col("P_helix"), st["color_helix"], "Helix ($P_H$)"),
+              (col("P_turn"), st["color_turn"], "Turn ($P_T$)"),
+              (col("P_extended"), st["color_extended"], "Extended ($P_E$)"),
+              (col("P_coil"), st["color_coil"], "Coil ($P_N$)")]
     z, pc1, pc2 = col("CheZOD_Z"), col("PC1"), col("PC2")
 
     d = out / "02_CheSPI"
@@ -951,13 +1281,13 @@ def plot_chespi(chespi_df, output_dir=None, show=False):
 
     fig, axes = overview(4)
     _draw_stacked(axes[0], layers, ymax=1.3)
-    _bar_axes(axes[0], px, None, "Population", None, ylabel_size=12)
+    _bar_axes(axes[0], px, None, "Population", None, overview=True)
     _draw_zscore(axes[1], z)
-    _bar_axes(axes[1], px, None, "CheZOD Z", None, ylabel_size=12)
+    _bar_axes(axes[1], px, None, "CheZOD Z", None, overview=True)
     _draw_signed(axes[2], pc1)
-    _bar_axes(axes[2], px, None, "PC1 (+ helix)", None, ylabel_size=12)
+    _bar_axes(axes[2], px, None, "PC1 (+ helix)", None, overview=True)
     _draw_signed(axes[3], pc2)
-    _bar_axes(axes[3], px, X, "PC2 (− turn)", None, ylabel_size=12)
+    _bar_axes(axes[3], px, X, "PC2 (− turn)", None, overview=True)
     save(fig, d / "CheSPI_overview.png")
 
     # ---------------------------------------------------------------- summary
@@ -968,12 +1298,12 @@ def plot_chespi(chespi_df, output_dir=None, show=False):
     if has_cacb:
         _draw_signed(axes[0], ca - cb)
         _bar_axes(axes[0], px, None, r"$\Delta\delta$C$\alpha$$-$$\Delta\delta$C$\beta$ (ppm)",
-                  None, ylabel_size=12)
+                  None, overview=True)
         k = 1
     _draw_stacked(axes[k], layers, ymax=1.3)
-    _bar_axes(axes[k], px, None, "CheSPI population", None, ylabel_size=12)
+    _bar_axes(axes[k], px, None, "CheSPI population", None, overview=True)
     _draw_zscore(axes[k + 1], z)
-    _bar_axes(axes[k + 1], px, X, "CheZOD Z", None, ylabel_size=12)
+    _bar_axes(axes[k + 1], px, X, "CheZOD Z", None, overview=True)
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name))
     save(fig, d / f"summary_{safe}_secondary_structure.png")
 

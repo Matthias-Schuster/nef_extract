@@ -430,6 +430,7 @@ def run_chespi(
     ionic_strength=0.15,
     physical_state="native",
     plots=True,
+    show_plot=None,
     seed=0,
     chespi_dir=None,
     update=False,
@@ -451,6 +452,9 @@ def run_chespi(
     pH, temperature (K), ionic_strength (M) : sample conditions for the random coil
         shifts (POTENCI). They are not stored in the NEF file.
     physical_state : passed to CheSPI ('native' as in CheSPI)
+    plots, show_plot : save the plots / also show them (e.g. in the Spyder plot pane).
+        show_plot=None follows the plot style (ef.set_style(..., show=...), default
+        True); about 15 figures per shift list, show_plot=False only saves them.
     seed : random seed for the 8-state prediction (genetic algorithm) so that repeated
         runs give the same result; None = not fixed. Your session's random state is
         restored afterwards.
@@ -561,7 +565,7 @@ def run_chespi(
 
                 if plots:
                     from .plotting import plot_chespi
-                    plot_chespi(df, output_dir=list_dir)
+                    plot_chespi(df, output_dir=list_dir, show_plot=show_plot)
 
                 off_txt = ", ".join(f"{a} {v:+.3f}" for a, v in offsets.items() if abs(v) > 0)
                 print(f"   ✅ {list_dir}" + (f"  (re-referenced: {off_txt} ppm)" if off_txt else ""))

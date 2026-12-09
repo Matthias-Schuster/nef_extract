@@ -53,7 +53,7 @@ nef_extract/
 │   ├── spectra_plot.py         # Input files for the plot scripts (2D and 1D/2D/3D)
 │   ├── utils.py                # Shared helper functions
 │   ├── dynamics.py             # T1/T2 relaxation fits & hetNOE
-│   ├── plotting.py             # Matplotlib data visualization
+│   ├── plotting.py             # Matplotlib plots + PLOT_STYLES (plot styles)
 │   ├── pymol_pdb.py            # PyMOL structure mapping & session generation
 │   ├── chespi.py               # CheSPI download, input files and results
 │   └── cyana.py                # CYANA format conversions & export logic
@@ -140,7 +140,8 @@ The ref_spectrum=s[0] needs to be defined if you have a mixture of 15N and 13C H
 
 In add_analysis_to_master you need to define a ref_spectra and spectra_to_analyze. 
 The spectra_to_analyze can be a single spectrum, or a list [1, 2] from the spectra menu or s for all spectra.
-With `align=True` all residues of the NEF sequence are added (residues without peaks stay empty). 
+The reference itself and spectra that are not in the master pivot (not 2D or other dimensions) are left out automatically, with a message.
+With `align=True` all residues of the NEF sequence are added (residues without peaks stay empty). Peaks that are not in the sequence (unassigned or other numbering) are left out; the number is printed. 
 Additional functions are described in the function definition. 
 
 CSPs and intensities are automatically calculated and stored in the data frame. 
@@ -175,7 +176,25 @@ Additional arguments are described in the function definition.
 * `plot_nmr_metrics` generates bar-plots for individual metrics.
 * `plot_combined` generates a dual-axis plot.
 * The intensity plots show the analysis settings (normalization, smoothing, error bars, detection limit) in the legend; `show_info=False` hides it.
-* `csp_to_pdb` maps the calculated metrics onto an input structure (automatically found in your project's `input/` folder).
+* `csp_to_pdb` maps the calculated metrics onto an input structure (automatically found in your project's `input/` folder, sub-folders like `pdb="ASF1A/input.pdb"` work too).
+  * All spectra of one metric share one colour scale, so the sessions can be compared (`common_scale=False`: one scale per spectrum, `max_val=...`: fixed).
+  * Structures with several chains: the NEF chain codes are matched to the PDB chains, otherwise the first chain is used; choose one with `chain="B"`. Other chains are grey.
+* `show_plot=False` only saves the files (handy with many spectra), `formats=["png", "svg"]` also saves e.g. SVG or PDF. Both work in every plot function and as part of the plot style.
+
+#### Plot styles
+All values that define the look of the plots (figure size, fonts, bar and line widths, colours, file formats, dpi, show) are collected in the dictionary `PLOT_STYLES` at the top of `extract_functions/plotting.py`. `"default"` is the standard look; `"paper"` (Arial, no titles, smaller fonts, PNG + SVG) and `"presentation"` (larger fonts) are examples.
+
+```python
+ef.set_style("paper")                                # all following plots
+ef.set_style("default", show=False, formats=["png", "svg"])   # with single changes
+ef.PLOT_STYLES["poster"] = {"label_size": 20, "tick_size": 14}   # own style from your script
+ef.get_style()                                       # all settings of the active style
+```
+
+* A new style only needs the values that differ from `"default"`, all others are taken from it. Add it to `PLOT_STYLES` in `plotting.py` to use it in every project.
+* Arguments of the plot functions (e.g. `color_csp="navy"`, `show_plot=False`) always win over the style.
+* Fonts of a style are only used for these plots and do not change other plots of the Python session.
+* A misspelled setting (e.g. `lable_size`) gives an error with the correct name.
 
 ```python
 # Generate individual bar plots
@@ -211,7 +230,7 @@ noe = ef.calc_hetnoe(all_peaks, sat=12, ref=13, noise=(None, None), project_data
 ef.plot_relaxation_rates(noe)           # hetNOE (auto y-range, or e.g. ylim=(-1, 1))
 # hetNOE: folded ~0.7-0.85; flexible loops/termini and disordered proteins 0.5 to -1
 
-ef.plot_dynamics_overview([t1, t2, noe])  # stacked R1 / R2 / hetNOE
+ef.plot_dynamics_overview([t1, t2, noe])  # stacked R1 / R2 / hetNOE (e.g. R2 at two fields: one panel each)
 ef.csp_to_pdb(t2, pdb="input.pdb")        # R2 on the structure, missing residues in grey
 ```
 
@@ -225,7 +244,7 @@ On the first run, `run_chespi` downloads the NMR-STAR 3.1 version of the script 
 ```python
 chespi = ef.run_chespi(all_sequences, all_shifts, output_dir=out_dir / "CheSPI",
                        pH=7.0, temperature=298, ionic_strength=0.15)   # defaults
-ef.plot_chespi(chespi["default"])   # replot one result
+ef.plot_chespi(chespi["default"])   # replot one result (show_plot=False: only save)
 ```
 
 ```text
@@ -241,6 +260,7 @@ CheSPI/<shift list>/
 * The sample conditions (pH, temperature, ionic strength) are not stored in the NEF. They define the random coil shifts (POTENCI), so set them for your sample.
 * CheSPI re-references the shifts if this improves the fit; the offsets are printed and stored in the Info sheet.
 * Only H/N shifts work, but the results are much less reliable than with CA/CB/CO.
+* The plots use the plot style and are shown like all other plots; `run_chespi(..., show_plot=False)` only saves them.
 * The 8-state prediction uses a genetic algorithm; `seed=0` (default) makes repeated runs identical.
 
 ### 7. Noise for the error bars
@@ -257,6 +277,7 @@ noe = ef.calc_hetnoe(all_peaks, sat=12, ref=11, noise=(None, None))   # (sat, re
 ```
 
 * Intensities and hetNOE: NEF values automatically. T1/T2: only with `use_nef_noise=True`; repeated delays are usually the better error source.
+* `noise` can be one number, a list (one value per spectrum, same order) or a dict `{spectrum name or menu number: SD}`.
 * A summary after each analysis shows which SD was used for every spectrum.
 * All options and the error formulas are described in the functions (`add_analysis_to_master`, `calc_hetnoe`, `fit_relaxation`).
 

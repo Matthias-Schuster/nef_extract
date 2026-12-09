@@ -792,3 +792,189 @@ def plot_dynamics_overview(
     print(f"✅ Saved overview to {save_dir / f'{filename}.png'}")
     plt.show()
     plt.close(fig)
+
+
+# =============================================================================
+# CheSPI (run_chespi)
+# =============================================================================
+
+CHESPI_BAR = dict(width=0.8, edgecolor="black", linewidth=0.35)
+CHESPI_LEGEND = dict(fontsize=9, framealpha=0.9, handlelength=1.5)
+C_POS, C_NEG = "tab:red", "tab:blue"                                   # > 0 red, < 0 blue
+C_HELIX, C_TURN, C_EXT, C_COIL = "tab:red", "tab:green", "tab:blue", "0.88"
+Z_ORDERED, Z_PARTIAL, Z_DISORDERED = "tab:red", "tab:orange", "tab:blue"
+
+
+def _patch(color, label):
+    from matplotlib.patches import Patch
+
+    return Patch(facecolor=color, edgecolor="black", linewidth=0.35, label=label)
+
+
+def _draw_signed(ax, values):
+    """Bars red (> 0) / blue (< 0); missing residues stay empty."""
+    v = np.nan_to_num(np.asarray(values, dtype=float), nan=0.0)
+    ax.bar(np.arange(len(v)), v, color=[C_POS if x >= 0 else C_NEG for x in v], **CHESPI_BAR)
+    ax.axhline(0, color="black", linewidth=0.6)
+
+
+def _draw_stacked(ax, layers, ymax=1.18):
+    """Populations stacked from 0 to 1; layers = [(values, color, label), ...]."""
+    n = len(layers[0][0])
+    bottom = np.zeros(n)
+    for vals, color, _ in layers:
+        v = np.nan_to_num(np.asarray(vals, dtype=float), nan=0.0)
+        ax.bar(np.arange(n), v, bottom=bottom, color=color, **CHESPI_BAR)
+        bottom += v
+    ax.set_ylim(0, ymax)
+    ax.set_yticks(np.arange(0, 1.01, 0.2))
+    ax.legend(handles=[_patch(c, lab) for _, c, lab in layers], loc="upper center",
+              ncol=len(layers), **CHESPI_LEGEND)
+
+
+def _draw_zscore(ax, z):
+    """CheZOD Z-scores coloured by order (thresholds 3 and 8)."""
+    zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
+    colors = [Z_ORDERED if v >= 8 else Z_PARTIAL if v >= 3 else Z_DISORDERED for v in zz]
+    ax.bar(np.arange(len(zz)), zz, color=colors, **CHESPI_BAR)
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.axhline(3.0, color="0.4", linestyle="--", linewidth=0.9)
+    ax.axhline(8.0, color="0.4", linestyle=":", linewidth=0.9)
+    # Free space above the bars for a one-line legend (as for the populations)
+    zmax = max(float(np.max(zz)) if len(zz) else 0.0, 8.0)
+    zmin = min(float(np.min(zz)) if len(zz) else 0.0, 0.0)
+    ax.set_ylim(zmin - 0.05 * (zmax - zmin), zmax + 0.35 * (zmax - zmin))
+    ax.legend(handles=[_patch(Z_ORDERED, "ordered (Z ≥ 8)"),
+                       _patch(Z_PARTIAL, "partially ordered (3 ≤ Z < 8)"),
+                       _patch(Z_DISORDERED, "disordered (Z < 3)")],
+              loc="upper center", ncol=3, **CHESPI_LEGEND)
+
+
+def plot_chespi(chespi_df, output_dir=None, show=False):
+    """
+    Plots of a run_chespi result (same style as the CSP plots), saved in
+    ``output_dir`` (default: the shift list folder of the result):
+
+      * ``00_summary/``: ΔδCα−ΔδCβ, CheSPI populations and CheZOD Z in one figure
+      * ``01_secondary_shifts/``: secondary shifts vs. POTENCI random coil per nucleus
+        (only nuclei with data) and an overview
+      * ``02_CheSPI/``: populations, CheZOD Z-score, PC1, PC2 and an overview
+
+    ``show=True`` also shows every figure (e.g. in the Spyder plot pane).
+    """
+    df = chespi_df
+    name = df.attrs.get("name", "CheSPI")
+    out = Path(output_dir) if output_dir else Path(df.attrs.get("output_dir", "results"))
+
+    codes = df["sequence_code"].astype(int).astype(str)
+    px = (codes + " " + df["res_single"].astype(str)).tolist()
+    n = len(px)
+    X = "Residue"
+
+    def single():
+        return plt.subplots(figsize=(max(n * 0.2, 6), 5))
+
+    def overview(panels):
+        fig, axes = plt.subplots(panels, 1, figsize=(max(n * 0.2, 6), 2.8 * panels),
+                                 sharex=True, squeeze=False)
+        return fig, axes[:, 0]
+
+    def save(fig, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, bbox_inches="tight", dpi=300)
+        if show:
+            plt.show()
+        plt.close(fig)
+
+    def col(key):
+        return df[key].to_numpy(dtype=float) if key in df.columns else np.full(n, np.nan)
+
+    # ---------------------------------------------------------------- secondary shifts
+    offsets = df.attrs.get("offsets", {})
+    off_txt = ", ".join(f"{a} {v:+.3f}" for a, v in offsets.items() if abs(v) > 0)
+    ref_note = "vs. POTENCI random coil" + (f" (re-referenced: {off_txt} ppm)" if off_txt else "")
+
+    ca, cb = col("SCS_CA"), col("SCS_CB")
+    scs_all = {
+        "CA": (ca, r"$\Delta\delta\,\mathrm{C}\alpha$ (ppm)", r"C$\alpha$ secondary shifts"),
+        "CB": (cb, r"$\Delta\delta\,\mathrm{C}\beta$ (ppm)", r"C$\beta$ secondary shifts"),
+        "CO": (col("SCS_C"), r"$\Delta\delta\,\mathrm{C}'$ (ppm)", r"C$'$ secondary shifts"),
+        "N": (col("SCS_N"), r"$\Delta\delta\,\mathrm{N}$ (ppm)", "N secondary shifts"),
+        "HN": (col("SCS_H"), r"$\Delta\delta\,\mathrm{H}^N$ (ppm)", r"H$^N$ secondary shifts"),
+        "HA": (col("SCS_HA"), r"$\Delta\delta\,\mathrm{H}\alpha$ (ppm)",
+               r"H$\alpha$ secondary shifts"),
+        "CA-CB": (ca - cb, r"$\Delta\delta\mathrm{C}\alpha - \Delta\delta\mathrm{C}\beta$ (ppm)",
+                  r"$\Delta\delta$C$\alpha$ $-$ $\Delta\delta$C$\beta$ (> 0 helix, < 0 extended)"),
+    }
+    scs = {k: v for k, v in scs_all.items() if np.isfinite(v[0]).any()}
+
+    d = out / "01_secondary_shifts"
+    for i, (key, (vals, ylabel, title)) in enumerate(scs.items()):
+        fig, ax = single()
+        _draw_signed(ax, vals)
+        _bar_axes(ax, px, X, ylabel, f"{title}: {ref_note}" if i == 0 else title)
+        save(fig, d / f"SCS_{key}.png")
+
+    if scs:
+        fig, axes = overview(len(scs))
+        for i, (ax, (vals, ylabel, _)) in enumerate(zip(axes, scs.values())):
+            _draw_signed(ax, vals)
+            _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, None, ylabel_size=12)
+        save(fig, d / "SCS_overview.png")
+
+    # ---------------------------------------------------------------- CheSPI
+    layers = [(col("P_helix"), C_HELIX, "Helix ($P_H$)"),
+              (col("P_turn"), C_TURN, "Turn ($P_T$)"),
+              (col("P_extended"), C_EXT, "Extended ($P_E$)"),
+              (col("P_coil"), C_COIL, "Coil ($P_N$)")]
+    z, pc1, pc2 = col("CheZOD_Z"), col("PC1"), col("PC2")
+
+    d = out / "02_CheSPI"
+    fig, ax = single()
+    _draw_stacked(ax, layers)
+    _bar_axes(ax, px, X, "CheSPI population", "CheSPI secondary structure populations (sum = 1)")
+    save(fig, d / "CheSPI_populations.png")
+
+    fig, ax = single()
+    _draw_zscore(ax, z)
+    _bar_axes(ax, px, X, "CheZOD Z-score", "CheZOD Z-score (deviation from random coil)")
+    save(fig, d / "CheZOD_Zscore.png")
+
+    for key, vals, title in (
+        ("PC1", pc1, "CheSPI PC1 (> 0 helical / < 0 extended / ~0 disordered)"),
+        ("PC2", pc2, "CheSPI PC2 (< 0 turn-like / > 0 regular helix or strand)"),
+    ):
+        fig, ax = single()
+        _draw_signed(ax, vals)
+        _bar_axes(ax, px, X, f"CheSPI {key}", title)
+        save(fig, d / f"CheSPI_{key}.png")
+
+    fig, axes = overview(4)
+    _draw_stacked(axes[0], layers, ymax=1.3)
+    _bar_axes(axes[0], px, None, "Population", None, ylabel_size=12)
+    _draw_zscore(axes[1], z)
+    _bar_axes(axes[1], px, None, "CheZOD Z", None, ylabel_size=12)
+    _draw_signed(axes[2], pc1)
+    _bar_axes(axes[2], px, None, "PC1 (+ helix)", None, ylabel_size=12)
+    _draw_signed(axes[3], pc2)
+    _bar_axes(axes[3], px, X, "PC2 (− turn)", None, ylabel_size=12)
+    save(fig, d / "CheSPI_overview.png")
+
+    # ---------------------------------------------------------------- summary
+    d = out / "00_summary"
+    has_cacb = np.isfinite(ca - cb).any()
+    fig, axes = overview(3 if has_cacb else 2)
+    k = 0
+    if has_cacb:
+        _draw_signed(axes[0], ca - cb)
+        _bar_axes(axes[0], px, None, r"$\Delta\delta$C$\alpha$$-$$\Delta\delta$C$\beta$ (ppm)",
+                  None, ylabel_size=12)
+        k = 1
+    _draw_stacked(axes[k], layers, ymax=1.3)
+    _bar_axes(axes[k], px, None, "CheSPI population", None, ylabel_size=12)
+    _draw_zscore(axes[k + 1], z)
+    _bar_axes(axes[k + 1], px, X, "CheZOD Z", None, ylabel_size=12)
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name))
+    save(fig, d / f"summary_{safe}_secondary_structure.png")
+
+    print(f"   plots -> {out}/00_summary, 01_secondary_shifts, 02_CheSPI")

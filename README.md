@@ -10,6 +10,7 @@ This pipeline automates tedious tasks such as extracting peak lists, calculating
 * **Automated CSP & Attenuation Calculations:** Automatically compute CSPs with nucleus-specific weights (adjustable per nucleus) and intensity ratios / attenuation (1 - I/I0), optionally with errors and detection limits from the spectral noise (e.g. PRE).
 * **Smart Auto-Routing:** The pipeline automatically resolves your project roots, inputs, and results directories based on the name of your script.
 * **Data Export to CYANA:** Instantly convert and export your NMR sequences, chemical shifts, and peak lists into CYANA files in a single command.
+* **CheSPI:** Secondary structure populations, CheZOD Z-scores and DSSP predictions from the chemical shifts of every shift list, with plots in the same style (CheSPI is downloaded automatically).
 * **Advanced Plotting:** Generate bar plots and dual-axis graphs combining CSPs and intensity attenuation.
 * **Dynamics:** Fit T1/T2 relaxation decays (R1/R2 with errors from duplicate delays, a given noise SD or the fit) and calculate {1H}-15N hetNOEs.
 * **Input for the NMR_plot scripts:** Spectrum metadata (paths, contour levels, colours) and peak label CSVs for 1D, 2D and 3D spectra.
@@ -54,7 +55,10 @@ nef_extract/
 │   ├── dynamics.py             # T1/T2 relaxation fits & hetNOE
 │   ├── plotting.py             # Matplotlib data visualization
 │   ├── pymol_pdb.py            # PyMOL structure mapping & session generation
+│   ├── chespi.py               # CheSPI download, input files and results
 │   └── cyana.py                # CYANA format conversions & export logic
+│
+├── external/CheSPI/            # Downloaded by run_chespi (not part of git)
 │
 ├── environment.yml             # Conda environment dependencies
 │
@@ -63,7 +67,8 @@ nef_extract/
 │   ├── nef_extract_Template_cyana.py     # CYANA export only                 │ COPY AND
 │   ├── nef_extract_Template_CSP.py       # CSPs / intensities                │ RENAME !
 │   ├── nef_extract_Template_CSP_excel.py # CSPs from a hand-corrected pivot  │
-│   ├── nef_extract_Template_dynamics.py  # T1, T2, hetNOE                    ┘
+│   ├── nef_extract_Template_dynamics.py  # T1, T2, hetNOE                    │
+│   ├── nef_extract_Template_chespi.py    # CheSPI secondary structure        ┘
 │   ├── nef_setup.py            # Auto-routing & directory generation script
 │
 ├── input/                      # Place your inputs (.nef and .pdb) here
@@ -78,7 +83,8 @@ nef_extract/
         ├── plots/              # Generated bar plots & combined plots
         ├── structures/         # PyMOL .pse sessions & .pdb files
         ├── csv/                # Peak label CSVs for the NMR_plot scripts
-        └── cyana/              # Exported .seq, .prot, and .peaks files
+        ├── cyana/              # Exported .seq, .prot, and .peaks files
+        └── CheSPI/<shift list>/  # chespi_results.xlsx, plots, PyMOL colours
 ```
 
 ## 🚀 Usage
@@ -86,7 +92,7 @@ nef_extract/
 `nef_extract` is designed to be used directly within a Python script. Below is a complete example demonstrating the standard workflow, utilizing the built-in auto-routing setup.
 
 ### 1. Setup and Extraction
-Pick the template that fits your project (`_all`, `_cyana`, `_CSP`, `_CSP_excel` or `_dynamics`), copy it to `nef_extract_<YourProject>.py` and change the FILE_NAME to your nef file. Copy your nef file into the input folder. The part after `nef_extract_` becomes the name of your results folder.
+Pick the template that fits your project (`_all`, `_cyana`, `_CSP`, `_CSP_excel`, `_dynamics` or `_chespi`), copy it to `nef_extract_<YourProject>.py` and change the FILE_NAME to your nef file. Copy your nef file into the input folder. The part after `nef_extract_` becomes the name of your results folder.
 
 Execute the script, optionally rename the spectra.
 `export_spectra_plot` generates all input files for the NMR_plot scripts (NMR_2D_plot repository). Call it after renaming, so the metadata and the CSV files use the same new names.
@@ -160,7 +166,7 @@ analysis_1 = ef.add_analysis_to_master(
 )
 ```
 
-**Errors and detection limit (e.g. PRE):** with a noise SD the analysis adds error bars and a detection limit per residue; ratios below it are shown in grey (≈ 0). The SD that CCPN stored in the NEF is used automatically, otherwise the value from `noise=` (see [section 6](#6-noise-for-the-error-bars)).
+**Errors and detection limit (e.g. PRE):** with a noise SD the analysis adds error bars and a detection limit per residue; ratios below it are shown in grey (≈ 0). The SD that CCPN stored in the NEF is used automatically, otherwise the value from `noise=` (see [section 7](#7-noise-for-the-error-bars)).
 
 ### 4. Plotting and Visualization
 Because the DataFrame tracks its own location metadata, plotting and PDB mapping functions require minimal arguments. 
@@ -201,7 +207,7 @@ ef.plot_relaxation_curves(t2)           # every decay with its fit
 ef.plot_relaxation_rates(t2)            # R2 (blue) and T2 (green) per residue, two figures
 ef.plot_relaxation_rates(t2, show="time", ylim=400)   # only T2 (ms); show="rate" for only R2
 
-noe = ef.calc_hetnoe(all_peaks, sat=12, ref=13, noise=(None, None), project_data=project_data)  # noise SD, see section 6
+noe = ef.calc_hetnoe(all_peaks, sat=12, ref=13, noise=(None, None), project_data=project_data)  # noise SD, see section 7
 ef.plot_relaxation_rates(noe)           # hetNOE (auto y-range, or e.g. ylim=(-1, 1))
 # hetNOE: folded ~0.7-0.85; flexible loops/termini and disordered proteins 0.5 to -1
 
@@ -211,7 +217,33 @@ ef.csp_to_pdb(t2, pdb="input.pdb")        # R2 on the structure, missing residue
 
 Rates are given in s⁻¹ and times in ms. The results are saved as `T2_analysis.xlsx` etc. (sheets: Results, Delays, Settings).
 
-### 6. Noise for the error bars
+### 6. CheSPI secondary structure
+Use `nef_extract_Template_chespi.py` (or `CHESPI = True` in `_all`). [CheSPI](https://github.com/protein-nmr/CheSPI) (Nielsen & Mulder, *J. Biomol. NMR* 2021, [doi:10.1007/s10858-021-00374-w](https://doi.org/10.1007/s10858-021-00374-w)) derives secondary structure populations, CheZOD Z-scores and DSSP 3/8-state probabilities from the chemical shifts. Please cite it when you use the results.
+
+On the first run, `run_chespi` downloads the NMR-STAR 3.1 version of the script (`chespi_for_nmrstar31.py`, fixed version, checked with its checksum) into `external/CheSPI/`. It runs inside Python, so you don't need any shell commands. Every shift list (and every chain in it) is converted to NMR-STAR, calculated and gets its own folder:
+
+```python
+chespi = ef.run_chespi(all_sequences, all_shifts, output_dir=out_dir / "CheSPI",
+                       pH=7.0, temperature=298, ionic_strength=0.15)   # defaults
+ef.plot_chespi(chespi["default"])   # replot one result
+```
+
+```text
+CheSPI/<shift list>/
+    chespi_results.xlsx      # per residue: Z-score, PC1-3, populations, SS3/SS8, secondary shifts; Info sheet
+    colCheSPI_<name>.pml     # CheSPI colours for PyMOL (your residue numbers)
+    00_summary/              # ΔδCα−ΔδCβ, populations and CheZOD Z
+    01_secondary_shifts/     # secondary shifts vs. POTENCI random coil per nucleus + overview
+    02_CheSPI/               # populations, CheZOD Z, PC1, PC2 + overview
+    chespi_files/            # input .str, chespi.log and the original CheSPI output
+```
+
+* The sample conditions (pH, temperature, ionic strength) are not stored in the NEF. They define the random coil shifts (POTENCI), so set them for your sample.
+* CheSPI re-references the shifts if this improves the fit; the offsets are printed and stored in the Info sheet.
+* Only H/N shifts work, but the results are much less reliable than with CA/CB/CO.
+* The 8-state prediction uses a genetic algorithm; `seed=0` (default) makes repeated runs identical.
+
+### 7. Noise for the error bars
 Error bars of intensity ratios (PRE), hetNOE and T1/T2 need the **standard deviation (SD) of the spectral noise**.
 
 In CCPN: right-click in the spectrum → **Estimate Noise...** (`EN`) → value **SD**. Press **Set Noise Level** and CCPN stores the SD in the NEF export. `extract_all_nef_data` reads it, the spectrum menu shows it, and the analyses use it automatically. Estimate every spectrum separately (not *Set Noise Level To All*).
@@ -232,4 +264,4 @@ noe = ef.calc_hetnoe(all_peaks, sat=12, ref=11, noise=(None, None))   # (sat, re
 Contributions, issues, and feature requests are welcome!
 
 ## 📝 License
-Distributed under the MIT License.
+Distributed under the MIT License. CheSPI is not part of this repository: it is downloaded from its own repository and keeps its authors' terms.

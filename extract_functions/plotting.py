@@ -1461,8 +1461,13 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
 
     # ---------------------------------------------------------------- secondary shifts
     offsets = df.attrs.get("offsets", {})
-    off_txt = ", ".join(f"{a} {v:+.3f}" for a, v in offsets.items() if abs(v) > 0)
-    ref_note = "vs. POTENCI random coil" + (f", re-referenced ({off_txt} ppm)" if off_txt else "")
+
+    def ref_note(atoms):
+        """Reference of the secondary shifts with the re-referencing offsets of ``atoms``."""
+        names = {"C": "C'", "H": "HN"}
+        off = ", ".join(f"{names.get(a, a)} {offsets[a]:+.3f}" for a in atoms
+                        if abs(offsets.get(a, 0.0)) > 0)
+        return "vs. POTENCI random coil" + (f", re-referenced {off} ppm" if off else "")
 
     ca, cb = col("SCS_CA"), col("SCS_CB")
     scs_all = {
@@ -1473,17 +1478,22 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
         "HN": (col("SCS_H"), r"$\Delta\delta\,\mathrm{H}^N$ (ppm)", r"H$^N$ secondary shifts"),
         "HA": (col("SCS_HA"), r"$\Delta\delta\,\mathrm{H}\alpha$ (ppm)",
                r"H$\alpha$ secondary shifts"),
+        "HB": (col("SCS_HB"), r"$\Delta\delta\,\mathrm{H}\beta$ (ppm)",
+               r"H$\beta$ secondary shifts"),
         "CA-CB": (ca - cb, r"$\Delta\delta\mathrm{C}\alpha - \Delta\delta\mathrm{C}\beta$ (ppm)",
                   r"$\Delta\delta$C$\alpha$ $-$ $\Delta\delta$C$\beta$"),
     }
     scs = {k: v for k, v in scs_all.items() if np.isfinite(v[0]).any()}
+    # CheSPI atom names behind every plot (for the re-referencing offsets in the title)
+    scs_atoms = {"CA": ["CA"], "CB": ["CB"], "CO": ["C"], "N": ["N"], "HN": ["H"],
+                 "HA": ["HA"], "HB": ["HB"], "CA-CB": ["CA", "CB"]}
 
     d = out / "01_secondary_shifts"
-    for i, (key, (vals, ylabel, title)) in enumerate(scs.items()):
+    for key, (vals, ylabel, title) in scs.items():
         fig, ax = single()
         _draw_signed(ax, vals, SCS_HELIX_SIGN[key])
         _direction_legend(ax, SCS_HELIX_SIGN[key])
-        _bar_axes(ax, px, X, ylabel, f"{title}: {ref_note}" if i == 0 else title)
+        _bar_axes(ax, px, X, ylabel, f"{title} {ref_note(scs_atoms[key])}")
         save(fig, d / f"SCS_{key}.png")
 
     if scs:
@@ -1491,7 +1501,9 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
         for i, (ax, (key, (vals, ylabel, _))) in enumerate(zip(axes, scs.items())):
             _draw_signed(ax, vals, SCS_HELIX_SIGN[key])
             _direction_legend(ax, SCS_HELIX_SIGN[key])
-            _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, None, overview=True)
+            title = (f"Secondary shifts {ref_note(['CA', 'CB', 'C', 'N', 'H', 'HA', 'HB'])}"
+                     if i == 0 else None)
+            _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, title, overview=True)
         save(fig, d / "SCS_overview.png")
 
     # ---------------------------------------------------------------- CheSPI

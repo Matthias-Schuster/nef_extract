@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .cyana import _chain_key
 from .utils import get_one_letter, parse_sequence_code
 
 # =============================================================================
@@ -107,9 +108,9 @@ def _safe_name(name):
 def _chain_sequence(sequences_dict, chain):
     """Sequence DataFrame of one chain (from any of the NEF sequence tables)."""
     for df in sequences_dict.values():
-        if "chain_code" not in df.columns:
+        if chain is None or "chain_code" not in df.columns:
             continue
-        sub = df[df["chain_code"].astype(str) == str(chain)]
+        sub = df[df["chain_code"].apply(_chain_key) == _chain_key(chain)]
         if not sub.empty:
             if "index" in sub.columns:
                 sub = sub.sort_values("index")
@@ -144,15 +145,43 @@ def _build_sequence(seq_df):
     return [c for c, _ in residues], "".join(aa for _, aa in residues)
 
 
-def _prepare_shifts(shift_df, chain, codes):
+def _check_numbering(df, codes, sequence):
+    """
+    Stops if the residue names of the shifts do not fit the sequence (e.g. sequence
+    numbered 1-151 but shifts 121-271): CheSPI would use the shifts for the wrong residues.
+    """
+    named = df[df["residue_name"].notna()] if "residue_name" in df.columns else df.iloc[:0]
+    names = {int(n): get_one_letter(r) for n, r in zip(named["seq_num"], named["residue_name"])}
+    letters = dict(zip(codes, sequence))
+    common = [n for n in names if n in letters and names[n] != "X"]
+    wrong = [n for n in common if names[n] != letters[n]]
+    if len(names) < 3 or len(wrong) <= max(1, 0.05 * len(common)):
+        return
+    # numbering offset that makes the residue names fit
+    best, best_hits = None, 0
+    for off in range(min(codes) - max(names), max(codes) - min(names) + 1):
+        hits = sum(1 for n, aa in names.items() if letters.get(n + off) == aa)
+        if hits > best_hits:
+            best, best_hits = off, hits
+    hint = ""
+    if best and best_hits >= 0.9 * len(names):
+        hint = (f" They fit if the shift numbers are shifted by {best:+d} "
+                f"(numbering of the sequence and the shifts differs in the NEF).")
+    raise ValueError(
+        f"residue names of the shifts do not fit the sequence ({len(wrong)} of "
+        f"{len(common)} residues, {len(names) - len(common)} outside the sequence)." + hint
+    )
+
+
+def _prepare_shifts(shift_df, chain, codes, sequence=None):
     """
     Shifts of one chain with the CheSPI atom names and the position (1..N) in the
     sequence. Like export_cyana_prot: '@' rows are removed, the CCPN i-1 names
-    ('3-1') only fill gaps.
+    ('3-1') only fill gaps. With ``sequence`` the residue names are checked.
     """
     df = shift_df
     if "chain_code" in df.columns:
-        df = df[df["chain_code"].astype(str) == str(chain)]
+        df = df[df["chain_code"].apply(_chain_key) == _chain_key(chain)]
     df = df[~df["sequence_code"].astype(str).str.startswith("@", na=False)].copy()
 
     df["seq_num"] = df["sequence_code"].apply(parse_sequence_code)
@@ -160,9 +189,11 @@ def _prepare_shifts(shift_df, chain, codes):
     df = df.dropna(subset=["seq_num", "chespi_atom", "value"])
 
     seq_str = df["sequence_code"].astype(str)
-    is_i_minus_1 = seq_str.str.contains("-", na=False) & ~seq_str.str.startswith("-", na=False)
+    is_i_minus_1 = seq_str.str.fullmatch(r"\s*-?\d+(?:\.0+)?\s*-\s*\d+\s*", na=False)
     df = pd.concat([df[~is_i_minus_1], df[is_i_minus_1]])
     df = df.drop_duplicates(subset=["seq_num", "chespi_atom"])
+    if sequence is not None:
+        _check_numbering(df[~is_i_minus_1.reindex(df.index, fill_value=False)], codes, sequence)
 
     position = {c: i + 1 for i, c in enumerate(codes)}
     df["position"] = df["seq_num"].map(position)
@@ -351,6 +382,54 @@ def _read_shifts(path):
     return scs, offsets
 
 
+def _check_assignment(shifts, work_dir, min_n=10, ratio=0.6):
+    """
+    Checks whether the C', CA, CB and N shifts fit the random coil shifts (POTENCI) of
+    their own residue clearly worse than those of the previous or next residue. This
+    finds assignments that are shifted by one residue (e.g. C' from a CON spectrum on
+    residue i instead of i-1). Returns a list of warnings.
+    """
+    files = sorted(work_dir.glob("outPOTENCI_*.txt"))
+    if not files:
+        return []
+    lines = files[0].read_text().splitlines()
+    header = lines[0].lstrip("#").split()
+    rc = {}
+    for line in lines[1:]:
+        p = line.split()
+        if len(p) != len(header):
+            continue
+        for atom, val in zip(header[2:], p[2:]):
+            try:
+                if float(val) != 0.0:
+                    rc[(int(p[0]), atom)] = float(val)
+            except ValueError:
+                pass
+
+    warnings = []
+    names = {"C": "C'", "CA": "CA", "CB": "CB", "N": "N"}
+    for atom, label in names.items():
+        sub = shifts[shifts["chespi_atom"] == atom]
+        obs = dict(zip(sub["position"], sub["value"].astype(float)))
+        med = {}
+        for k in (-1, 0, 1):
+            dev = [abs(v - rc[(pos + k, atom)]) for pos, v in obs.items()
+                   if (pos + k, atom) in rc and (pos, atom) in rc]
+            if len(dev) >= min_n:
+                med[k] = float(np.median(dev))
+        if 0 not in med:
+            continue
+        best = min(med, key=med.get)
+        if best != 0 and med[best] < ratio * med[0]:
+            which = "previous residue (i-1)" if best == -1 else "next residue (i+1)"
+            warnings.append(
+                f"{label} shifts fit the random coil of the {which} better than their own "
+                f"residue (median deviation {med[best]:.2f} vs {med[0]:.2f} ppm): "
+                f"assignment shifted by one residue? Results unreliable."
+            )
+    return warnings
+
+
 # Weights of the nuclei in CheSPI (refined_weights in the script); the offsets in the
 # log are in units of shift / weight
 CHESPI_WEIGHTS = {"C": 0.1846, "CA": 0.1982, "CB": 0.1544, "HA": 0.02631, "H": 0.06708,
@@ -421,14 +500,18 @@ def _collect_results(work_dir, run_id, color_id, codes, sequence):
             row[key] = get(comps, pos, i)
         for i, key in enumerate(["P_helix", "P_turn", "P_coil", "P_extended"]):
             row[key] = get(pops, pos, i)
-        row["SS3"] = get(max3, pos, 0)
-        row["SS3_prob"] = get(max3, pos, 1)
-        row["SS8"] = get(max8, pos, 0)
-        row["SS8_prob"] = get(max8, pos, 1)
         for i, key in enumerate(["helix", "strand", "coil"]):
             row[f"P3_{key}"] = get(probs3, pos, i)
         for i, key in enumerate(SS8_CLASSES):
             row[f"P8_{key}"] = get(probs8, pos, i)
+        # SS3 / SS8 = CheSPI prediction (best path of its genetic algorithm). CheSPI writes
+        # it together with the probability of the most probable class, which can be another
+        # class; use the probability of the predicted class instead
+        row["SS3"] = get(max3, pos, 0)
+        row["SS3_prob"] = row.get({"H": "P3_helix", "S": "P3_strand", "C": "P3_coil"}
+                                  .get(row["SS3"], ""), np.nan)
+        row["SS8"] = get(max8, pos, 0)
+        row["SS8_prob"] = row.get(f"P8_{row['SS8']}", np.nan)
         # CheSPI writes observed - POTENCI without its re-referencing; subtract the
         # offsets so that the values are the ones CheSPI used for the components
         for atom in ["CA", "CB", "C", "N", "H", "HA", "HB"]:
@@ -534,8 +617,8 @@ def run_chespi(
         # Chains with assigned shifts in this list
         if "chain_code" in shift_df.columns:
             assigned = ~shift_df["sequence_code"].astype(str).str.startswith("@", na=False)
-            chains = shift_df.loc[assigned, "chain_code"].dropna().astype(str)
-            chains = [c for c in chains.value_counts().index if not c.startswith("@")]
+            chains = shift_df.loc[assigned, "chain_code"].apply(_chain_key)
+            chains = [c for c in chains.value_counts().index if c]
         else:
             chains = [None]
         if not chains:
@@ -550,7 +633,7 @@ def run_chespi(
                 if seq_df is None:
                     raise ValueError(f"no sequence found for chain '{chain}'")
                 codes, sequence = _build_sequence(seq_df)
-                shifts = _prepare_shifts(shift_df, chain, codes)
+                shifts = _prepare_shifts(shift_df, chain, codes, sequence)
                 if shifts.empty:
                     raise ValueError("no backbone shifts (H, N, C, CA, CB, HA, HB)")
 
@@ -574,12 +657,16 @@ def run_chespi(
                 df, offsets = _collect_results(work_dir, f"{safe}_chespi", safe, codes, sequence)
                 if df["P_helix"].isna().all():
                     raise RuntimeError(f"CheSPI wrote no results, see {work_dir / 'chespi.log'}")
+                checks = _check_assignment(shifts, work_dir)
+                for warning in checks:
+                    print(f"   ⚠️  {warning}")
 
                 df.attrs = {
                     "name": name,
                     "chain": chain,
                     "output_dir": str(list_dir),
                     "offsets": offsets,
+                    "warnings": checks,
                     "conditions": {"pH": pH, "temperature": temperature,
                                    "ionic_strength": ionic_strength},
                 }
@@ -597,6 +684,7 @@ def run_chespi(
                         ("shifts used", ", ".join(f"{a} {n}" for a, n in counts.items())),
                     ]
                     + [(f"re-referencing offset {a} (ppm)", v) for a, v in offsets.items()]
+                    + [("assignment check", w) for w in checks or ["OK (no shifted assignment found)"]]
                     + [
                         ("SCS_* columns", "observed - POTENCI random coil - re-referencing "
                                           "offset (the values CheSPI uses)"),
@@ -610,6 +698,9 @@ def run_chespi(
                                                        "and S/coil ('non-folded'), sum = 1"),
                         ("P8_*", "DSSP 8-state probabilities: H alpha, G 3-10, I pi helix, "
                                  "E strand, B bridge, T turn, S bend, - coil"),
+                        ("SS3 / SS8", "CheSPI prediction (best path of its genetic algorithm) "
+                                      "and its probability; can differ from the most "
+                                      "probable class in P3_* / P8_*"),
                     ]
                     + [
                         ("CheSPI version", f"protein-nmr/CheSPI {CHESPI_COMMIT[:7]} ({CHESPI_SCRIPT})"),

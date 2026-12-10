@@ -155,7 +155,10 @@ def _check_numbering(df, codes, sequence):
     letters = dict(zip(codes, sequence))
     common = [n for n in names if n in letters and names[n] != "X"]
     wrong = [n for n in common if names[n] != letters[n]]
-    if len(names) < 3 or len(wrong) <= max(1, 0.05 * len(common)):
+    if len(names) < 3:
+        return
+    # fine if the names fit and most shift residues are in the sequence
+    if len(wrong) <= max(1, 0.05 * len(common)) and len(common) >= 0.5 * len(names):
         return
     # numbering offset that makes the residue names fit
     best, best_hits = None, 0
@@ -167,10 +170,12 @@ def _check_numbering(df, codes, sequence):
     if best and best_hits >= 0.9 * len(names):
         hint = (f" They fit if the shift numbers are shifted by {best:+d} "
                 f"(numbering of the sequence and the shifts differs in the NEF).")
-    raise ValueError(
-        f"residue names of the shifts do not fit the sequence ({len(wrong)} of "
-        f"{len(common)} residues, {len(names) - len(common)} outside the sequence)." + hint
-    )
+    if common:
+        detail = (f"{len(wrong)} of {len(common)} residues, "
+                  f"{len(names) - len(common)} outside the sequence")
+    else:
+        detail = f"none of the {len(names)} residues is in the sequence"
+    raise ValueError(f"residue names of the shifts do not fit the sequence ({detail})." + hint)
 
 
 def _prepare_shifts(shift_df, chain, codes, sequence=None):
@@ -267,6 +272,21 @@ def write_chespi_star(shifts, sequence, path, name, pH, temperature, ionic_stren
 # =============================================================================
 # 3. Run the CheSPI script (isolated)
 # =============================================================================
+
+
+# Files CheSPI writes into its working folder (removed before a new run, so that no
+# result of an earlier run with other conditions or shifts is read)
+CHESPI_OUTPUT = ["*_chespi.str", "cheSPIplot*", "chespi.log", "colCheSPI*", "colors*.txt",
+                 "components*.txt", "max3_*", "max8_*", "outPOTENCI_*", "outpepKalc_*",
+                 "populations*.txt", "probs3_*", "probs8_*", "shifts*.txt", "short3_*",
+                 "short8_*"]
+
+
+def _clean_work_dir(work_dir):
+    for pattern in CHESPI_OUTPUT:
+        for f in work_dir.glob(pattern):
+            if f.is_file():
+                f.unlink()
 
 
 def _run_chespi_script(script, star_file, sequence, pH, temperature, ionic_strength,
@@ -389,10 +409,10 @@ def _check_assignment(shifts, work_dir, min_n=10, ratio=0.6):
     finds assignments that are shifted by one residue (e.g. C' from a CON spectrum on
     residue i instead of i-1). Returns a list of warnings.
     """
-    files = sorted(work_dir.glob("outPOTENCI_*.txt"))
+    files = list(work_dir.glob("outPOTENCI_*.txt"))
     if not files:
         return []
-    lines = files[0].read_text().splitlines()
+    lines = max(files, key=lambda f: f.stat().st_mtime).read_text().splitlines()
     header = lines[0].lstrip("#").split()
     rc = {}
     for line in lines[1:]:
@@ -640,6 +660,7 @@ def run_chespi(
                 list_dir = output_dir / safe
                 work_dir = list_dir / "chespi_files"
                 work_dir.mkdir(parents=True, exist_ok=True)
+                _clean_work_dir(work_dir)
                 star_file = work_dir / f"{safe}.str"
                 write_chespi_star(shifts, sequence, star_file, safe,
                                   pH, temperature, ionic_strength)

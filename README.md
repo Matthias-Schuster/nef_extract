@@ -273,15 +273,31 @@ Every shift list (and every chain in it) gets its own folder:
 CheSPI/<shift list>/
     chespi_results.xlsx      # per residue: Z-score, PC1-3, populations, SS3/SS8, secondary shifts; Info sheet
     colCheSPI_<name>.pml     # CheSPI colours for PyMOL (your residue numbers)
-    00_summary/              # ΔδCα−ΔδCβ, populations and CheZOD Z
-    01_secondary_shifts/     # secondary shifts vs. POTENCI random coil per nucleus
-    02_CheSPI/               # populations, CheZOD Z, PC1, PC2
+    00_summary/              # ΔδCα−ΔδCβ, CheSPI colours (height = CheZOD Z) and populations
+    01_secondary_shifts/     # secondary shifts vs. POTENCI random coil per nucleus (re-referenced)
+    02_CheSPI/               # CheSPI colours, populations, CheZOD Z, PC1, PC2, DSSP 8-state;
+                             # overview (4 panels) and overview_SS8 (with DSSP 8-state)
     chespi_files/            # input .str, chespi.log and the original CheSPI output
 ```
 
 * The sample conditions are not stored in the NEF. They define the random coil shifts (POTENCI), so set them for your sample.
 * H/N shifts alone work, but CA/CB/CO give much more reliable results.
-* CheSPI re-references the shifts if this improves the fit; the offsets are printed and stored in the Info sheet.
+* CheSPI re-references the shifts if this improves the fit; the offsets are printed and stored in the Info sheet. The secondary shifts in the Excel file and the plots include this correction, so they are the values CheSPI uses.
+
+How to read the values (Nielsen & Mulder 2021):
+
+| Value | Meaning |
+|---|---|
+| CheZOD Z | Order (deviation from random coil, sign ignored). Z < 8 is disordered (as in CheSPI, line in the plots); fully formed helices / strands reach about 13–15. |
+| PC1 | Type of structure: > 0 helical, < 0 extended, ≈ 0 disordered |
+| PC2 | Within a class, mainly H-bonding: < 0 turn-like, > 0 regular helix or strand |
+| P_H, P_T, P_E, P_N | Populations of helix (DSSP G/H/I), turn (T), extended (E/B) and non-folded (S + coil), sum = 1 |
+| SS3 / SS8, P8_* | Prediction of the DSSP class of a single structure (3 / 8 classes) and the confidence of this prediction. These are not populations: most useful for folded proteins, for IDPs mostly coil. |
+| CheSPI colour | From PC1 / PC2: red helix, blue extended, green turn, grey disordered, orange / yellow helix ends |
+
+Residues without shifts: CheSPI uses a 3-residue window, so a residue next to a gap still gets values from its neighbours. Residues with no shifts in the window (and the first and last residue) have no result; they are empty in the Excel file and in the plots.
+
+Colours of the secondary shift plots: red = helix-like, blue = extended-like. For Cβ, Hα, N and HN **negative** values are helix-like, so the colour follows the structure and not the sign.
 
 ## 7. Noise for the error bars
 

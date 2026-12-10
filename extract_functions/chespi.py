@@ -351,6 +351,42 @@ def _read_shifts(path):
     return scs, offsets
 
 
+# Weights of the nuclei in CheSPI (refined_weights in the script); the offsets in the
+# log are in units of shift / weight
+CHESPI_WEIGHTS = {"C": 0.1846, "CA": 0.1982, "CB": 0.1544, "HA": 0.02631, "H": 0.06708,
+                  "N": 0.4722, "HB": 0.02154}
+
+
+def _applied_offsets(log_path, run_id, file_offsets):
+    """
+    Re-referencing offsets (ppm) that CheSPI really applied for the components.
+
+    CheSPI runs its shift analysis several times: 'ofcor' / 'nocor' estimate offsets,
+    the final run ('ofcornew' / 'nocornew') applies the offsets of 'ofcor' / 'nocor'.
+    The 'off' lines in shifts<ID>.txt are new estimates of that final run and can differ
+    slightly, so the applied values are read from the log. Falls back to the file values
+    if the log has no such lines.
+    """
+    if not log_path.exists():
+        return file_offsets
+    lines = log_path.read_text().splitlines()
+    final = None
+    for line in lines:
+        p = line.split()
+        if len(p) >= 2 and p[-2] == run_id and p[-1] in ("ofcornew", "nocornew"):
+            final = p[-1][:-3]  # 'ofcor' or 'nocor'
+    if final is None:
+        return file_offsets
+    applied = {atom: 0.0 for atom in file_offsets}
+    for line in lines:
+        p = line.split()
+        # using offset correction: AT offset adAIC n ID label
+        if line.startswith("using offset correction:") and len(p) >= 8 \
+                and p[-2] == run_id and p[-1] == final and p[3] in CHESPI_WEIGHTS:
+            applied[p[3]] = round(float(p[4]) * CHESPI_WEIGHTS[p[3]], 4)
+    return applied
+
+
 def _read_colors(path):
     """colors<ID>.txt -> {pos: (r, g, b)} with values 0-255."""
     colors = {}
@@ -371,7 +407,8 @@ def _collect_results(work_dir, run_id, color_id, codes, sequence):
     probs3 = _read_rows(work_dir / f"probs3_{run_id}.txt", 3)         # H, S, C
     max8 = _read_rows(work_dir / f"max8_{run_id}.txt", 3, label_col=True)
     max3 = _read_rows(work_dir / f"max3_{run_id}.txt", 3, label_col=True)
-    scs, offsets = _read_shifts(work_dir / f"shifts{run_id}.txt")
+    scs, file_offsets = _read_shifts(work_dir / f"shifts{run_id}.txt")
+    offsets = _applied_offsets(work_dir / "chespi.log", run_id, file_offsets)
     colors = _read_colors(work_dir / f"colors{color_id}.txt")
 
     def get(dct, pos, i):
@@ -392,11 +429,19 @@ def _collect_results(work_dir, run_id, color_id, codes, sequence):
             row[f"P3_{key}"] = get(probs3, pos, i)
         for i, key in enumerate(SS8_CLASSES):
             row[f"P8_{key}"] = get(probs8, pos, i)
+        # CheSPI writes observed - POTENCI without its re-referencing; subtract the
+        # offsets so that the values are the ones CheSPI used for the components
         for atom in ["CA", "CB", "C", "N", "H", "HA", "HB"]:
             if atom in scs:
-                row[f"SCS_{atom}"] = scs[atom].get(pos, np.nan)
+                row[f"SCS_{atom}"] = scs[atom].get(pos, np.nan) - offsets.get(atom, 0.0)
         rgb = colors.get(pos)
         row["CheSPI_color"] = "#%02x%02x%02x" % rgb if rgb else np.nan
+        if pos not in comps:
+            # no shifts in the 3-residue window: CheSPI still guesses SS3/SS8 from the
+            # sequence alone (posterior 0); leave these residues empty
+            for key in row:
+                if key.startswith(("SS3", "SS8", "P3_", "P8_", "CheSPI_color")):
+                    row[key] = np.nan
         rows.append(row)
 
     return pd.DataFrame(rows), offsets
@@ -454,7 +499,7 @@ def run_chespi(
     physical_state : passed to CheSPI ('native' as in CheSPI)
     plots, show_plot : save the plots / also show them (e.g. in the Spyder plot pane).
         show_plot=None follows the plot style (ef.set_style(..., show=...), default
-        True); about 15 figures per shift list, show_plot=False only saves them.
+        True); up to 17 figures per shift list, show_plot=False only saves them.
     seed : random seed for the 8-state prediction (genetic algorithm) so that repeated
         runs give the same result; None = not fixed. Your session's random state is
         restored afterwards.
@@ -552,6 +597,18 @@ def run_chespi(
                         ("shifts used", ", ".join(f"{a} {n}" for a, n in counts.items())),
                     ]
                     + [(f"re-referencing offset {a} (ppm)", v) for a, v in offsets.items()]
+                    + [
+                        ("SCS_* columns", "observed - POTENCI random coil - re-referencing "
+                                          "offset (the values CheSPI uses)"),
+                        ("CheZOD_Z", "order: < 8 disordered (paper), fully formed helix / "
+                                     "strand about 13-15"),
+                        ("PC1", "> 0 helical, < 0 extended, ~0 disordered"),
+                        ("PC2", "< 0 turn-like, > 0 regular helix or strand"),
+                        ("P_helix/turn/extended/coil", "populations of DSSP G/H/I, T, E/B "
+                                                       "and S/coil ('non-folded'), sum = 1"),
+                        ("P8_*", "DSSP 8-state probabilities: H alpha, G 3-10, I pi helix, "
+                                 "E strand, B bridge, T turn, S bend, - coil"),
+                    ]
                     + [
                         ("CheSPI version", f"protein-nmr/CheSPI {CHESPI_COMMIT[:7]} ({CHESPI_SCRIPT})"),
                         ("citation", "Nielsen & Mulder, J. Biomol. NMR 75, 273-291 (2021)"),

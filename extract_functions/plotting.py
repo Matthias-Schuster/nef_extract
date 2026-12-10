@@ -65,7 +65,7 @@ PLOT_STYLES = {
         "cutoff_color": "red",         # CSP cutoff line (plot_nmr_metrics, cutoff=...)
         "cutoff_style": ":",
         "cutoff_width": 1,
-        "threshold_color": "0.4",      # CheZOD Z = 3 and 8 lines
+        "threshold_color": "0.4",      # CheZOD Z = 8 line
         "threshold_width": 0.9,
 
         # --- Colours: CSP / intensity analyses ---
@@ -94,15 +94,19 @@ PLOT_STYLES = {
         "curve_suptitle_size": 12,     # page title
 
         # --- Colours: CheSPI ---
-        "color_positive": "tab:red",   # secondary shifts / PC1 / PC2 > 0
-        "color_negative": "tab:blue",  # < 0
+        "color_positive": "tab:red",   # secondary shifts / PC1: helix-like direction
+        "color_negative": "tab:blue",  # extended-like direction
+        "color_regular": "tab:purple",  # PC2 > 0 (regular helix or strand); < 0 = color_turn
         "color_helix": "tab:red",
         "color_turn": "tab:green",
         "color_extended": "tab:blue",
-        "color_coil": "0.88",
+        "color_coil": "0.88",          # non-folded (bend + coil)
+        "ss8_colors": {                # DSSP 8-state plot (colours as in CheSPI)
+            "H": "tab:red", "G": "magenta", "I": "pink", "T": "tab:green",
+            "E": "tab:blue", "B": "tab:cyan", "S": "0.45", "-": "0.88",
+        },
         "color_ordered": "tab:red",    # CheZOD Z >= 8
-        "color_partial": "tab:orange",  # 3 <= Z < 8
-        "color_disordered": "tab:blue",  # Z < 3
+        "color_disordered": "tab:blue",  # Z < 8 (CheSPI / Nielsen & Mulder 2021)
 
         # --- Further matplotlib settings (rcParams), e.g. {"axes.linewidth": 1,
         #     "ytick.labelsize": 8} (numbers on the y-axis) ---
@@ -1264,14 +1268,56 @@ def plot_dynamics_overview(
 # CheSPI (run_chespi)
 # =============================================================================
 
+# Sign of a helix-like secondary shift per nucleus (sign of the first CheSPI weight,
+# Nielsen & Mulder 2021, Fig. 1): Cα, C' and Hβ are > 0 in helices, Cβ, Hα, N and HN < 0
+SCS_HELIX_SIGN = {"CA": 1, "CO": 1, "HB": 1, "CA-CB": 1, "CB": -1, "HA": -1, "N": -1, "HN": -1}
 
-def _draw_signed(ax, values):
-    """Bars red (> 0) / blue (< 0); missing residues stay empty."""
+# Order of the DSSP classes in the stacked SS8 plot (helices, turn, strands, bend, coil)
+SS8_ORDER = [
+    ("H", "H α-helix"), ("G", "G 3$_{10}$-helix"), ("I", "I π-helix"), ("T", "T turn"),
+    ("E", "E strand"), ("B", "B bridge"), ("S", "S bend"), ("-", "– coil"),
+]
+
+
+def _chespi_rgb(pc1, pc2):
+    """CheSPI colour of a residue (Nielsen & Mulder 2021, Eq. 4-5; as in CheSPI)."""
+    i = (np.clip(pc1, -12, 12) + 12) / 24
+    j = (np.clip(pc2, -8, 8) + 8) / 16
+    return (float(i), float(1 - j), float(1 - i))
+
+
+def _draw_signed(ax, values, sign=1):
+    """
+    Bars coloured by direction: helix-like red, extended-like blue. ``sign`` is the
+    sign of a helix-like value (+1 for Cα, C', PC1; -1 for Cβ, Hα, N, HN).
+    """
     st = _style()
     v = np.nan_to_num(np.asarray(values, dtype=float), nan=0.0)
-    colors = [st["color_positive"] if x >= 0 else st["color_negative"] for x in v]
+    colors = [st["color_positive"] if x * sign >= 0 else st["color_negative"] for x in v]
     ax.bar(np.arange(len(v)), v, color=colors, width=st["bar_width"], **_bar_kw())
     _zero_line(ax)
+
+
+def _direction_legend(ax, sign, loc="best", ncol=1):
+    """Legend for _draw_signed: which sign is helix-like for this nucleus."""
+    st = _style()
+    helix, ext = ("> 0", "< 0") if sign > 0 else ("< 0", "> 0")
+    ax.legend(handles=[_patch(st["color_positive"], f"helix-like ({helix})"),
+                       _patch(st["color_negative"], f"extended-like ({ext})")],
+              loc=loc, ncol=ncol, **_legend_kw())
+
+
+def _draw_pc2(ax, pc2, legend=True):
+    """PC2: < 0 turn-like (green), > 0 regular helix or strand (purple, as in CheSPI colours)."""
+    st = _style()
+    v = np.nan_to_num(np.asarray(pc2, dtype=float), nan=0.0)
+    colors = [st["color_regular"] if x >= 0 else st["color_turn"] for x in v]
+    ax.bar(np.arange(len(v)), v, color=colors, width=st["bar_width"], **_bar_kw())
+    _zero_line(ax)
+    if legend:
+        ax.legend(handles=[_patch(st["color_regular"], "regular helix / strand (> 0)"),
+                           _patch(st["color_turn"], "turn-like (< 0)")],
+                  loc="best", **_legend_kw())
 
 
 def _draw_stacked(ax, layers, ymax=1.18):
@@ -1280,33 +1326,77 @@ def _draw_stacked(ax, layers, ymax=1.18):
     n = len(layers[0][0])
     bottom = np.zeros(n)
     for vals, color, _ in layers:
-        v = np.nan_to_num(np.asarray(vals, dtype=float), nan=0.0)
+        v = np.clip(np.nan_to_num(np.asarray(vals, dtype=float), nan=0.0), 0, None)
         ax.bar(np.arange(n), v, bottom=bottom, color=color, width=st["bar_width"], **_bar_kw())
         bottom += v
     ax.set_ylim(0, ymax)
     ax.set_yticks(np.arange(0, 1.01, 0.2))
-    ax.legend(handles=[_patch(c, lab) for _, c, lab in layers], loc="upper center",
-              ncol=len(layers), **_legend_kw())
+    handles = [_patch(c, lab) for _, c, lab in layers]
+    ax.legend(handles=handles, loc="upper center", ncol=len(handles), **_legend_kw())
 
 
-def _draw_zscore(ax, z):
-    """CheZOD Z-scores coloured by order (thresholds 3 and 8)."""
-    st = _style()
-    c_ord, c_part, c_dis = st["color_ordered"], st["color_partial"], st["color_disordered"]
-    zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
-    colors = [c_ord if v >= 8 else c_part if v >= 3 else c_dis for v in zz]
-    ax.bar(np.arange(len(zz)), zz, color=colors, width=st["bar_width"], **_bar_kw())
-    _zero_line(ax)
-    ax.axhline(3.0, color=st["threshold_color"], linestyle="--", linewidth=st["threshold_width"])
-    ax.axhline(8.0, color=st["threshold_color"], linestyle=":", linewidth=st["threshold_width"])
-    # Free space above the bars for a one-line legend (as for the populations)
+def _z_limits(ax, zz):
+    """Free space above the bars for a one-line legend (as for the populations)."""
     zmax = max(float(np.max(zz)) if len(zz) else 0.0, 8.0)
     zmin = min(float(np.min(zz)) if len(zz) else 0.0, 0.0)
     ax.set_ylim(zmin - 0.05 * (zmax - zmin), zmax + 0.35 * (zmax - zmin))
-    ax.legend(handles=[_patch(c_ord, "ordered (Z ≥ 8)"),
-                       _patch(c_part, "partially ordered (3 ≤ Z < 8)"),
-                       _patch(c_dis, "disordered (Z < 3)")],
-              loc="upper center", ncol=3, **_legend_kw())
+
+
+def _z_lines(ax):
+    st = _style()
+    _zero_line(ax)
+    ax.axhline(8.0, color=st["threshold_color"], linestyle="--", linewidth=st["threshold_width"])
+
+
+def _z_line_handle():
+    """Legend entry for the Z = 8 line."""
+    from matplotlib.lines import Line2D
+
+    st = _style()
+    return Line2D([], [], color=st["threshold_color"], linestyle="--",
+                  linewidth=st["threshold_width"], label="Z = 8")
+
+
+def _draw_zscore(ax, z):
+    """CheZOD Z-scores coloured by order (Z < 8 disordered, as in CheSPI)."""
+    st = _style()
+    c_ord, c_dis = st["color_ordered"], st["color_disordered"]
+    zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
+    colors = [c_ord if v >= 8 else c_dis for v in zz]
+    ax.bar(np.arange(len(zz)), zz, color=colors, width=st["bar_width"], **_bar_kw())
+    _z_lines(ax)
+    _z_limits(ax, zz)
+    ax.legend(handles=[_patch(c_ord, "ordered (Z ≥ 8)"), _patch(c_dis, "disordered (Z < 8)"),
+                       _z_line_handle()], loc="upper center", ncol=3, **_legend_kw())
+
+
+def _draw_chespi_colors(ax, z, pc1, pc2):
+    """CheSPI colour plot (as in CheSPI and Fig. 4a of the paper): bar height = CheZOD Z,
+    colour from PC1 / PC2 (red helix, blue extended, green turn, grey disordered)."""
+    st = _style()
+    zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
+    colors = [_chespi_rgb(a, b) if np.isfinite(a) and np.isfinite(b) else (1, 1, 1)
+              for a, b in zip(pc1, pc2)]
+    ax.bar(np.arange(len(zz)), zz, color=colors, width=st["bar_width"], **_bar_kw())
+    _z_lines(ax)
+    _z_limits(ax, zz)
+    # points of the CheSPI colour map (paper, Fig. 2b) as colour key
+    examples = [((10.0, 3.0), "helix"), ((10.0, -4.0), "helix end"), ((2.0, -7.0), "turn"),
+                ((-10.0, 4.0), "extended"), ((0.0, 0.0), "disordered")]
+    handles = [_patch(_chespi_rgb(*pc), lab) for pc, lab in examples]
+    handles.append(_z_line_handle())
+    ax.legend(handles=handles, loc="upper center", ncol=len(handles), **_legend_kw())
+
+
+def _draw_ss8(ax, df, ymax=1.18):
+    """DSSP 8-state probabilities of CheSPI, stacked (sum = 1)."""
+    st = _style()
+    layers = []
+    for key, label in SS8_ORDER:
+        col = f"P8_{key}"
+        vals = df[col].to_numpy(dtype=float) if col in df.columns else np.zeros(len(df))
+        layers.append((vals, st["ss8_colors"][key], label))
+    _draw_stacked(ax, layers, ymax=ymax)
 
 
 @_styled
@@ -1315,10 +1405,20 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
     Plots of a run_chespi result (same style as the CSP plots), saved in
     ``output_dir`` (default: the shift list folder of the result):
 
-      * ``00_summary/``: ΔδCα−ΔδCβ, CheSPI populations and CheZOD Z in one figure
+      * ``00_summary/``: ΔδCα−ΔδCβ, CheSPI colours (height = CheZOD Z) and populations
       * ``01_secondary_shifts/``: secondary shifts vs. POTENCI random coil per nucleus
-        (only nuclei with data) and an overview
-      * ``02_CheSPI/``: populations, CheZOD Z-score, PC1, PC2 and an overview
+        (re-referenced as in CheSPI; only nuclei with data) and an overview
+      * ``02_CheSPI/``: CheSPI colours, populations, CheZOD Z-score, PC1, PC2,
+        DSSP 8-state prediction, an overview and an overview with the DSSP 8-state panel
+
+    Residues without CheSPI result (no shifts in the 3-residue window) stay empty.
+    Residues next to a gap still get values from their neighbours.
+
+    Colours of the secondary shifts and PC1: red = helix-like, blue = extended-like. For
+    Cβ, Hα, N and HN negative values are helix-like (Nielsen & Mulder 2021, Fig. 1).
+    PC2: green = turn-like (< 0), purple = regular helix or strand (> 0).
+    CheZOD Z: Z < 8 is disordered (as in CheSPI); fully formed helices and strands reach
+    about 13-15.
 
     ``show_plot``: show every figure (e.g. in the Spyder plot pane). Default: plot style
     ('show'). ``formats``: e.g. ["png", "svg"], default: plot style.
@@ -1352,7 +1452,7 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
     # ---------------------------------------------------------------- secondary shifts
     offsets = df.attrs.get("offsets", {})
     off_txt = ", ".join(f"{a} {v:+.3f}" for a, v in offsets.items() if abs(v) > 0)
-    ref_note = "vs. POTENCI random coil" + (f" (re-referenced: {off_txt} ppm)" if off_txt else "")
+    ref_note = "vs. POTENCI random coil" + (f", re-referenced ({off_txt} ppm)" if off_txt else "")
 
     ca, cb = col("SCS_CA"), col("SCS_CB")
     scs_all = {
@@ -1364,76 +1464,106 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
         "HA": (col("SCS_HA"), r"$\Delta\delta\,\mathrm{H}\alpha$ (ppm)",
                r"H$\alpha$ secondary shifts"),
         "CA-CB": (ca - cb, r"$\Delta\delta\mathrm{C}\alpha - \Delta\delta\mathrm{C}\beta$ (ppm)",
-                  r"$\Delta\delta$C$\alpha$ $-$ $\Delta\delta$C$\beta$ (> 0 helix, < 0 extended)"),
+                  r"$\Delta\delta$C$\alpha$ $-$ $\Delta\delta$C$\beta$"),
     }
     scs = {k: v for k, v in scs_all.items() if np.isfinite(v[0]).any()}
 
     d = out / "01_secondary_shifts"
     for i, (key, (vals, ylabel, title)) in enumerate(scs.items()):
         fig, ax = single()
-        _draw_signed(ax, vals)
+        _draw_signed(ax, vals, SCS_HELIX_SIGN[key])
+        _direction_legend(ax, SCS_HELIX_SIGN[key])
         _bar_axes(ax, px, X, ylabel, f"{title}: {ref_note}" if i == 0 else title)
         save(fig, d / f"SCS_{key}.png")
 
     if scs:
         fig, axes = overview(len(scs))
-        for i, (ax, (vals, ylabel, _)) in enumerate(zip(axes, scs.values())):
-            _draw_signed(ax, vals)
+        for i, (ax, (key, (vals, ylabel, _))) in enumerate(zip(axes, scs.items())):
+            _draw_signed(ax, vals, SCS_HELIX_SIGN[key])
+            _direction_legend(ax, SCS_HELIX_SIGN[key])
             _bar_axes(ax, px, X if i == len(scs) - 1 else None, ylabel, None, overview=True)
         save(fig, d / "SCS_overview.png")
 
     # ---------------------------------------------------------------- CheSPI
+    # stacked from the bottom: helix, turn, non-folded, extended (on top)
     layers = [(col("P_helix"), st["color_helix"], "Helix ($P_H$)"),
               (col("P_turn"), st["color_turn"], "Turn ($P_T$)"),
-              (col("P_extended"), st["color_extended"], "Extended ($P_E$)"),
-              (col("P_coil"), st["color_coil"], "Coil ($P_N$)")]
+              (col("P_coil"), st["color_coil"], "Non-folded ($P_N$)"),
+              (col("P_extended"), st["color_extended"], "Extended ($P_E$)")]
     z, pc1, pc2 = col("CheZOD_Z"), col("PC1"), col("PC2")
+    has_ss8 = any(f"P8_{k}" in df.columns for k, _ in SS8_ORDER)
+
+    # residues without CheSPI result (no shifts in the 3-residue window) stay empty
+    def chespi_axes(ax, xlabel, ylabel, title, overview_panel=False):
+        _bar_axes(ax, px, xlabel, ylabel, title, overview=overview_panel)
 
     d = out / "02_CheSPI"
     fig, ax = single()
+    _draw_chespi_colors(ax, z, pc1, pc2)
+    chespi_axes(ax, X, "CheZOD Z-score", "CheSPI colours (bar height = CheZOD Z-score)")
+    save(fig, d / "CheSPI_colors.png")
+
+    fig, ax = single()
     _draw_stacked(ax, layers)
-    _bar_axes(ax, px, X, "CheSPI population", "CheSPI secondary structure populations (sum = 1)")
+    chespi_axes(ax, X, "CheSPI population", "CheSPI secondary structure populations (sum = 1)")
     save(fig, d / "CheSPI_populations.png")
 
     fig, ax = single()
     _draw_zscore(ax, z)
-    _bar_axes(ax, px, X, "CheZOD Z-score", "CheZOD Z-score (deviation from random coil)")
+    chespi_axes(ax, X, "CheZOD Z-score", "CheZOD Z-score (deviation from random coil)")
     save(fig, d / "CheZOD_Zscore.png")
 
-    for key, vals, title in (
-        ("PC1", pc1, "CheSPI PC1 (> 0 helical / < 0 extended / ~0 disordered)"),
-        ("PC2", pc2, "CheSPI PC2 (< 0 turn-like / > 0 regular helix or strand)"),
-    ):
-        fig, ax = single()
-        _draw_signed(ax, vals)
-        _bar_axes(ax, px, X, f"CheSPI {key}", title)
-        save(fig, d / f"CheSPI_{key}.png")
+    fig, ax = single()
+    _draw_signed(ax, pc1)
+    _direction_legend(ax, 1)
+    chespi_axes(ax, X, "CheSPI PC1", "CheSPI PC1 (> 0 helical / < 0 extended / ~0 disordered)")
+    save(fig, d / "CheSPI_PC1.png")
 
-    fig, axes = overview(4)
-    _draw_stacked(axes[0], layers, ymax=1.3)
-    _bar_axes(axes[0], px, None, "Population", None, overview=True)
-    _draw_zscore(axes[1], z)
-    _bar_axes(axes[1], px, None, "CheZOD Z", None, overview=True)
-    _draw_signed(axes[2], pc1)
-    _bar_axes(axes[2], px, None, "PC1 (+ helix)", None, overview=True)
-    _draw_signed(axes[3], pc2)
-    _bar_axes(axes[3], px, X, "PC2 (− turn)", None, overview=True)
-    save(fig, d / "CheSPI_overview.png")
+    fig, ax = single()
+    _draw_pc2(ax, pc2)
+    chespi_axes(ax, X, "CheSPI PC2", "CheSPI PC2 (< 0 turn-like / > 0 regular helix or strand)")
+    save(fig, d / "CheSPI_PC2.png")
+
+    if has_ss8:
+        fig, ax = single()
+        _draw_ss8(ax, df)
+        chespi_axes(ax, X, "Probability", "CheSPI DSSP 8-state prediction (probabilities)")
+        save(fig, d / "CheSPI_SS8.png")
+
+    # overview: colours, populations, PC1, PC2 (+ DSSP 8-state in a second file)
+    for with_ss8 in ([False, True] if has_ss8 else [False]):
+        panels = 5 if with_ss8 else 4
+        fig, axes = overview(panels)
+        _draw_chespi_colors(axes[0], z, pc1, pc2)
+        chespi_axes(axes[0], None, "CheZOD Z", None, True)
+        _draw_stacked(axes[1], layers, ymax=1.3)
+        chespi_axes(axes[1], None, "Population", None, True)
+        _draw_signed(axes[2], pc1)
+        _direction_legend(axes[2], 1)
+        chespi_axes(axes[2], None, "PC1 (+ helix)", None, True)
+        _draw_pc2(axes[3], pc2)
+        chespi_axes(axes[3], None if with_ss8 else X, "PC2 (− turn)", None, True)
+        if with_ss8:
+            _draw_ss8(axes[4], df, ymax=1.3)
+            chespi_axes(axes[4], X, "DSSP 8-state", None, True)
+        save(fig, d / ("CheSPI_overview_SS8.png" if with_ss8 else "CheSPI_overview.png"))
 
     # ---------------------------------------------------------------- summary
+    # secondary shifts (ΔδCα−ΔδCβ, if available), CheSPI colours, populations
     d = out / "00_summary"
     has_cacb = np.isfinite(ca - cb).any()
     fig, axes = overview(3 if has_cacb else 2)
     k = 0
     if has_cacb:
         _draw_signed(axes[0], ca - cb)
-        _bar_axes(axes[0], px, None, r"$\Delta\delta$C$\alpha$$-$$\Delta\delta$C$\beta$ (ppm)",
-                  None, overview=True)
+        _direction_legend(axes[0], 1)
+        chespi_axes(axes[0], None, r"$\Delta\delta$C$\alpha$$-$$\Delta\delta$C$\beta$ (ppm)",
+                    None, True)
         k = 1
-    _draw_stacked(axes[k], layers, ymax=1.3)
-    _bar_axes(axes[k], px, None, "CheSPI population", None, overview=True)
-    _draw_zscore(axes[k + 1], z)
-    _bar_axes(axes[k + 1], px, X, "CheZOD Z", None, overview=True)
+    _draw_chespi_colors(axes[k], z, pc1, pc2)
+    chespi_axes(axes[k], None, "CheZOD Z", None, True)
+    _draw_stacked(axes[k + 1], layers, ymax=1.3)
+    chespi_axes(axes[k + 1], X, "CheSPI population", None, True)
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name))
     save(fig, d / f"summary_{safe}_secondary_structure.png")
 

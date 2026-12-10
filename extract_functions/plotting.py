@@ -65,7 +65,7 @@ PLOT_STYLES = {
         "cutoff_color": "red",         # CSP cutoff line (plot_nmr_metrics, cutoff=...)
         "cutoff_style": ":",
         "cutoff_width": 1,
-        "threshold_color": "0.4",      # CheZOD Z = 8 line
+        "threshold_color": "0.4",      # CheZOD Z = 3 and 8 lines
         "threshold_width": 0.9,
 
         # --- Colours: CSP / intensity analyses ---
@@ -105,8 +105,9 @@ PLOT_STYLES = {
             "H": "tab:red", "G": "magenta", "I": "pink", "T": "tab:green",
             "E": "tab:blue", "B": "tab:cyan", "S": "0.45", "-": "0.88",
         },
-        "color_ordered": "tab:red",    # CheZOD Z >= 8
-        "color_disordered": "tab:blue",  # Z < 8 (CheSPI / Nielsen & Mulder 2021)
+        "color_ordered": "tab:red",    # CheZOD Z >= 8: fully formed structure
+        "color_partial": "tab:orange",  # 3 <= Z < 8: partially formed (Nielsen & Mulder 2016)
+        "color_disordered": "tab:blue",  # Z < 3: disordered
 
         # --- Further matplotlib settings (rcParams), e.g. {"axes.linewidth": 1,
         #     "ytick.labelsize": 8} (numbers on the y-axis) ---
@@ -1342,32 +1343,40 @@ def _z_limits(ax, zz):
     ax.set_ylim(zmin - 0.05 * (zmax - zmin), zmax + 0.35 * (zmax - zmin))
 
 
+# CheZOD Z limits: Z = 8 order / disorder in CheSPI (Nielsen & Mulder 2021) and fully
+# formed structure above 8; Z = 3 disorder limit of CheZOD, 3-8 partially formed /
+# fractionally populated structure (Nielsen & Mulder 2016)
+Z_LINES = ((8.0, "--"), (3.0, ":"))
+
+
 def _z_lines(ax):
     st = _style()
     _zero_line(ax)
-    ax.axhline(8.0, color=st["threshold_color"], linestyle="--", linewidth=st["threshold_width"])
+    for z, style in Z_LINES:
+        ax.axhline(z, color=st["threshold_color"], linestyle=style, linewidth=st["threshold_width"])
 
 
-def _z_line_handle():
-    """Legend entry for the Z = 8 line."""
+def _z_line_handles():
+    """Legend entries for the Z = 8 and Z = 3 lines."""
     from matplotlib.lines import Line2D
 
     st = _style()
-    return Line2D([], [], color=st["threshold_color"], linestyle="--",
-                  linewidth=st["threshold_width"], label="Z = 8")
+    return [Line2D([], [], color=st["threshold_color"], linestyle=style,
+                   linewidth=st["threshold_width"], label=f"Z = {z:g}") for z, style in Z_LINES]
 
 
 def _draw_zscore(ax, z):
-    """CheZOD Z-scores coloured by order (Z < 8 disordered, as in CheSPI)."""
+    """CheZOD Z-scores coloured by order (limits 3 and 8, see Z_LINES)."""
     st = _style()
-    c_ord, c_dis = st["color_ordered"], st["color_disordered"]
+    c_ord, c_part, c_dis = st["color_ordered"], st["color_partial"], st["color_disordered"]
     zz = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
-    colors = [c_ord if v >= 8 else c_dis for v in zz]
+    colors = [c_ord if v >= 8 else c_part if v >= 3 else c_dis for v in zz]
     ax.bar(np.arange(len(zz)), zz, color=colors, width=st["bar_width"], **_bar_kw())
     _z_lines(ax)
     _z_limits(ax, zz)
-    ax.legend(handles=[_patch(c_ord, "ordered (Z ≥ 8)"), _patch(c_dis, "disordered (Z < 8)"),
-                       _z_line_handle()], loc="upper center", ncol=3, **_legend_kw())
+    handles = [_patch(c_ord, "ordered (Z ≥ 8)"), _patch(c_part, "partially formed (3 ≤ Z < 8)"),
+               _patch(c_dis, "disordered (Z < 3)")] + _z_line_handles()
+    ax.legend(handles=handles, loc="upper center", ncol=len(handles), **_legend_kw())
 
 
 def _draw_chespi_colors(ax, z, pc1, pc2):
@@ -1384,7 +1393,7 @@ def _draw_chespi_colors(ax, z, pc1, pc2):
     examples = [((10.0, 3.0), "helix"), ((10.0, -4.0), "helix end"), ((2.0, -7.0), "turn"),
                 ((-10.0, 4.0), "extended"), ((0.0, 0.0), "disordered")]
     handles = [_patch(_chespi_rgb(*pc), lab) for pc, lab in examples]
-    handles.append(_z_line_handle())
+    handles += _z_line_handles()
     ax.legend(handles=handles, loc="upper center", ncol=len(handles), **_legend_kw())
 
 
@@ -1417,8 +1426,9 @@ def plot_chespi(chespi_df, output_dir=None, show_plot=None, formats=None):
     Colours of the secondary shifts and PC1: red = helix-like, blue = extended-like. For
     Cβ, Hα, N and HN negative values are helix-like (Nielsen & Mulder 2021, Fig. 1).
     PC2: green = turn-like (< 0), purple = regular helix or strand (> 0).
-    CheZOD Z: Z < 8 is disordered (as in CheSPI); fully formed helices and strands reach
-    about 13-15.
+    CheZOD Z: Z >= 8 fully formed structure (CheSPI: Z < 8 disordered), 3 <= Z < 8
+    partially formed / fractionally populated, Z < 3 disordered (CheZOD, Nielsen & Mulder
+    2016). Fully formed helices and strands reach about 13-15.
 
     ``show_plot``: show every figure (e.g. in the Spyder plot pane). Default: plot style
     ('show'). ``formats``: e.g. ["png", "svg"], default: plot style.

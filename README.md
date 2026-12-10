@@ -288,7 +288,7 @@ How to read the values (Nielsen & Mulder 2021):
 
 | Value | Meaning |
 |---|---|
-| CheZOD Z | Order (deviation from random coil, sign ignored). Z < 8 is disordered (as in CheSPI, line in the plots); fully formed helices / strands reach about 13–15. |
+| CheZOD Z | Order (deviation from random coil, sign ignored). Z ≥ 8 fully formed structure (CheSPI uses Z < 8 as disordered), 3 ≤ Z < 8 partially formed / fractionally populated structure, Z < 3 disordered (CheZOD: Nielsen & Mulder, *Front. Mol. Biosci.* 2016, [doi:10.3389/fmolb.2016.00004](https://doi.org/10.3389/fmolb.2016.00004)). Fully formed helices / strands reach about 13–15. Lines at Z = 3 and 8 in the plots. |
 | PC1 | Type of structure: > 0 helical, < 0 extended, ≈ 0 disordered |
 | PC2 | Within a class, mainly H-bonding: < 0 turn-like, > 0 regular helix or strand |
 | P_H, P_T, P_E, P_N | Populations of helix (DSSP G/H/I), turn (T), extended (E/B) and non-folded (S + coil), sum = 1 |

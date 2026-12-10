@@ -600,7 +600,9 @@ def run_chespi(
                     + [
                         ("SCS_* columns", "observed - POTENCI random coil - re-referencing "
                                           "offset (the values CheSPI uses)"),
-                        ("CheZOD_Z", "order: < 8 disordered (paper), fully formed helix / "
+                        ("CheZOD_Z", "order: >= 8 fully formed structure (CheSPI 2021: "
+                                     "< 8 disordered), 3-8 partially formed, < 3 disordered "
+                                     "(CheZOD, Nielsen & Mulder 2016); fully formed helix / "
                                      "strand about 13-15"),
                         ("PC1", "> 0 helical, < 0 extended, ~0 disordered"),
                         ("PC2", "< 0 turn-like, > 0 regular helix or strand"),

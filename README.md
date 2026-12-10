@@ -282,6 +282,7 @@ CheSPI/<shift list>/
 
 * The sample conditions are not stored in the NEF. They define the random coil shifts (POTENCI), so set them for your sample.
 * H/N shifts alone work, but CA/CB/CO give much more reliable results.
+* Checks before and after CheSPI (printed and in the Info sheet): a shift list is skipped if the residue names of the shifts do not fit the sequence (e.g. sequence numbered 1–151, shifts 121–271; the message gives the offset). A warning appears if the C', CA, CB or N shifts fit the random coil of the previous or next residue better than their own, i.e. the assignment is shifted by one residue (typical for C' from CON spectra put on residue i instead of i−1).
 * CheSPI re-references the shifts if this improves the fit; the offsets are printed and stored in the Info sheet. The secondary shifts in the Excel file and the plots include this correction, so they are the values CheSPI uses.
 
 How to read the values (Nielsen & Mulder 2021):
@@ -292,7 +293,7 @@ How to read the values (Nielsen & Mulder 2021):
 | PC1 | Type of structure: > 0 helical, < 0 extended, ≈ 0 disordered |
 | PC2 | Within a class, mainly H-bonding: < 0 turn-like, > 0 regular helix or strand |
 | P_H, P_T, P_E, P_N | Populations of helix (DSSP G/H/I), turn (T), extended (E/B) and non-folded (S + coil), sum = 1 |
-| SS3 / SS8, P8_* | Prediction of the DSSP class of a single structure (3 / 8 classes) and the confidence of this prediction. These are not populations: most useful for folded proteins, for IDPs mostly coil. |
+| SS3 / SS8, P8_* | Prediction of the DSSP class of a single structure (3 / 8 classes, best path of CheSPI's genetic algorithm) with its probability, and the probabilities of all classes (P3_*, P8_*). The predicted class can differ from the most probable one. These are not populations: most useful for folded proteins, for IDPs mostly coil. |
 | CheSPI colour | From PC1 / PC2: red helix, blue extended, green turn, grey disordered, orange / yellow helix ends |
 
 Residues without shifts: CheSPI uses a 3-residue window, so a residue next to a gap still gets values from its neighbours. Residues with no shifts in the window (and the first and last residue) have no result; they are empty in the Excel file and in the plots.
